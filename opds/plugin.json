@@ -1,0 +1,61 @@
+{
+  "id": "org.hearth.plugins.opds",
+  "name": "OPDS Feed",
+  "version": "1.0.0",
+  "description": "OPDS 1.2 catalog for Hearth books and comics, with OPDS-PSE page streaming and OPDS Progression sync.",
+  "author": "Hearth Team",
+  "category": "Catalog",
+  "min_hearth_version": "1.0.0",
+  "entrypoint": "plugin:OpdsPlugin",
+  "capabilities": [
+    "api.router"
+  ],
+  "config_schema": {
+    "title": "OpdsConfig",
+    "type": "object",
+    "properties": {
+      "feed_page_size": {
+        "title": "Feed Page Size",
+        "type": "integer",
+        "default": 50,
+        "minimum": 1,
+        "maximum": 500,
+        "description": "Number of book entries per acquisition feed page."
+      },
+      "thumbnail_width": {
+        "title": "Cover Thumbnail Width (px)",
+        "type": "integer",
+        "default": 240,
+        "minimum": 50,
+        "maximum": 1000,
+        "description": "Maximum width of thumbnail cover links."
+      },
+      "enable_page_streaming": {
+        "title": "Enable Page Streaming (OPDS-PSE)",
+        "type": "boolean",
+        "default": true,
+        "description": "Expose cbz/cbr/PDF pages one at a time via /opds/stream/{bookId}."
+      },
+      "enable_progression": {
+        "title": "Enable Reading Progression (OPDS Progression)",
+        "type": "boolean",
+        "default": true,
+        "description": "Expose /opds/progression/{bookId} for reading-position sync."
+      },
+      "max_page_width": {
+        "title": "Maximum Streamed Page Width (px)",
+        "type": "integer",
+        "default": 2000,
+        "minimum": 50,
+        "maximum": 4096,
+        "description": "Upper bound for the width query parameter on streamed pages."
+      },
+      "public_url": {
+        "title": "Public Base URL",
+        "type": "string",
+        "default": "",
+        "description": "Optional external base URL for feed links when behind a reverse proxy."
+      }
+    }
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "id": "org.hearth.plugins.simkl",
+  "name": "Simkl",
+  "version": "1.1.0",
+  "description": "Sync watch state with Simkl per user: push watched history and import Simkl history into Hearth.",
+  "author": "Hearth Team",
+  "category": "Scrobblers",
+  "min_hearth_version": "1.0.0",
+  "entrypoint": "plugin:SimklPlugin",
+  "capabilities": [
+    "scrobbler",
+    "api.router",
+    "task",
+    "scheduled"
+  ],
+  "config_schema": {
+    "title": "SimklConfig",
+    "type": "object",
+    "properties": {
+      "client_id": {
+        "title": "Client ID",
+        "type": "string",
+        "description": "Client ID of an AUTH V2 app registered at simkl.com/applications."
+      },
+      "client_secret": {
+        "title": "Client Secret",
+        "type": "string",
+        "secret": true,
+        "description": "Client secret for Server apps & services. Leave empty for TV/device apps."
+      },
+      "base_url": {
+        "title": "API Base URL",
+        "type": "string",
+        "default": "https://api.simkl.com",
+        "description": "Simkl API base URL."
+      },
+      "timeout_seconds": {
+        "title": "Request Timeout (seconds)",
+        "type": "number",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 60,
+        "description": "Timeout for outbound Simkl requests."
+      }
+    },
+    "required": [
+      "client_id"
+    ]
+  }
+}
