@@ -320,3 +320,114 @@ async def test_jellyfin_plugin_config_reaches_public_info(
     assert public.status_code == 200
     assert public.json()["ServerName"] == "Configured Hearth"
     assert public.json()["Version"] == "12.9.9"
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_native_client_compat_endpoints(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    await _setup_admin(api_client)
+    lib_id, lib_root = await _create_library(db_settings, db_sessionmaker, "movies", "movie")
+    video_path = lib_root / "Inception (2010).mp4"
+    video_path.write_bytes(b"0123456789ABCDEF")
+
+    async with db_sessionmaker() as session:
+        item_id = uuid.uuid4().hex
+        session.add(
+            MediaItem(
+                id=item_id,
+                library_id=lib_id,
+                type="movie",
+                title="Inception",
+                sort_title=sort_title("Inception"),
+                year=2010,
+                movie=Movie(item_id=item_id),
+                files=[
+                    MediaFile(
+                        id=uuid.uuid4().hex,
+                        item_id=item_id,
+                        path=str(video_path),
+                        size_bytes=16,
+                        mtime=1.0,
+                        partial_hash="native-compat",
+                        container="mp4",
+                        streams_json={
+                            "streams": [
+                                {"index": 0, "codec_type": "video", "codec_name": "h264"}
+                            ],
+                            "chapters": [
+                                {"index": 0, "start_seconds": 0, "title": "Chapter 1"}
+                            ],
+                        },
+                    )
+                ],
+            )
+        )
+        await session.commit()
+
+    auth_header = {
+        "X-Emby-Authorization": (
+            'MediaBrowser Client="Findroid", Device="Pixel", DeviceId="native-1", Version="1.0"'
+        )
+    }
+    login_res = await api_client.post(
+        "/Users/AuthenticateByName",
+        headers=auth_header,
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login_res.status_code == 200
+    user_id = login_res.json()["User"]["Id"]
+    headers = {"X-Emby-Token": login_res.json()["AccessToken"]}
+
+    # Native clients use /UserItems/Resume, not only /Items/Resume.
+    resume_res = await api_client.get(
+        "/UserItems/Resume",
+        headers=headers,
+        params={"userId": user_id, "limit": 6, "includeItemTypes": "Movie"},
+    )
+    assert resume_res.status_code == 200
+    assert resume_res.headers["content-type"].startswith("application/json")
+    assert "Items" in resume_res.json()
+    for item in resume_res.json()["Items"]:
+        assert item["UserData"]["ItemId"] == item["Id"]
+
+    # Findroid's suggestions row calls /Suggestions with lowercase parameters.
+    suggestions_res = await api_client.get(
+        "/Suggestions",
+        headers=headers,
+        params={"userId": user_id, "limit": 6, "type": "Movie"},
+    )
+    assert suggestions_res.status_code == 200
+    assert any(item["Name"] == "Inception" for item in suggestions_res.json()["Items"])
+
+    # Native SDKs require these MediaStream booleans on every stream.
+    playback_res = await api_client.post(
+        f"/Items/{item_id}/PlaybackInfo", headers=headers, json={}
+    )
+    assert playback_res.status_code == 200
+    for source in playback_res.json()["MediaSources"]:
+        assert {
+            "ReadAtNativeFramerate",
+            "IgnoreDts",
+            "IgnoreIndex",
+            "GenPtsInput",
+            "HasSegments",
+        }.issubset(source)
+
+        for stream in source["MediaStreams"]:
+            assert {
+                "IsInterlaced",
+                "IsHearingImpaired",
+                "IsOriginal",
+                "IsTextSubtitleStream",
+                "SupportsExternalStream",
+            }.issubset(stream)
+
+    # A bare root item query must return collection folders, not media items.
+    views_res = await api_client.get(f"/Users/{user_id}/Items", headers=headers)
+    assert views_res.status_code == 200
+    assert any(view.get("CollectionType") == "movies" for view in views_res.json()["Items"])
+    for view in views_res.json()["Items"]:
+        assert view["UserData"]["ItemId"] == view["Id"]

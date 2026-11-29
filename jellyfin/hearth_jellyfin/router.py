@@ -658,42 +658,102 @@ def create_jellyfin_router() -> APIRouter:
         keys: KeysDep,
         session: SessionDep,
         user_id: str | None = None,
+        userId: str | None = None,
         ParentId: str | None = None,
+        parentId: str | None = None,
         IncludeItemTypes: str | None = None,
+        includeItemTypes: str | None = None,
         ExcludeItemTypes: str | None = None,
+        excludeItemTypes: str | None = None,
         Recursive: bool = False,
+        recursive: bool = False,
         SortBy: str | None = None,
+        sortBy: str | None = None,
         SortOrder: str | None = None,
+        sortOrder: str | None = None,
         StartIndex: int = 0,
+        startIndex: int | None = None,
         Limit: int = 100,
+        limit: int | None = None,
         SearchTerm: str | None = None,
+        searchTerm: str | None = None,
         Filters: str | None = None,
+        filters: str | None = None,
         Genres: str | None = None,
+        genres: str | None = None,
         Years: str | None = None,
+        years: str | None = None,
         Ids: str | None = None,
+        ids: str | None = None,
         Fields: str | None = None,
+        fields: str | None = None,
     ) -> dict[str, Any]:
-        if user_id is not None:
-            _resolve_target_user_id(user_id, user)
+        target_user_id = user_id or userId
+        if target_user_id is not None:
+            _resolve_target_user_id(target_user_id, user)
+        parent = ParentId or parentId
+        include_types = IncludeItemTypes or includeItemTypes
+        exclude_types = ExcludeItemTypes or excludeItemTypes
+        term = SearchTerm or searchTerm
+        filter_value = Filters or filters
+        genre_value = Genres or genres
+        year_value = Years or years
+        id_value = Ids or ids
+        start = startIndex if startIndex is not None else StartIndex
+        page_limit = limit if limit is not None else Limit
+
+        # Jellyfin returns library folders for a bare root query. Native clients
+        # use it to populate the "My media" tab; returning media items there
+        # makes them discard every entry because no collectionType is present.
+        if not any(
+            (
+                parent,
+                include_types,
+                exclude_types,
+                Recursive or recursive,
+                term,
+                filter_value,
+                genre_value,
+                year_value,
+                id_value,
+            )
+        ):
+            lib_ids = await _accessible_library_ids(session, user)
+            libs = (
+                list(
+                    await session.scalars(
+                        select(Library).where(Library.id.in_(lib_ids)).order_by(Library.name.asc())
+                    )
+                )
+                if lib_ids
+                else []
+            )
+            items = [library_to_view_dto(lib, server_id_for_keys(keys)) for lib in libs]
+            return {
+                "Items": items[start : start + page_limit],
+                "TotalRecordCount": len(items),
+                "StartIndex": start,
+            }
+
         return await _query_items(
             request,
             user,
             keys,
             session,
-            parent_id=ParentId,
-            include_item_types=IncludeItemTypes,
-            exclude_item_types=ExcludeItemTypes,
-            recursive=Recursive,
-            sort_by=SortBy,
-            sort_order=SortOrder,
-            start_index=StartIndex,
-            limit=Limit,
-            search_term=SearchTerm,
-            filters=Filters,
-            genres=Genres,
-            years=Years,
-            ids=Ids,
-            fields=Fields,
+            parent_id=parent,
+            include_item_types=include_types,
+            exclude_item_types=exclude_types,
+            recursive=Recursive or recursive,
+            sort_by=SortBy or sortBy,
+            sort_order=SortOrder or sortOrder,
+            start_index=start,
+            limit=page_limit,
+            search_term=term,
+            filters=filter_value,
+            genres=genre_value,
+            years=year_value,
+            ids=id_value,
+            fields=Fields or fields,
         )
 
     @router.get("/Items/Latest")
@@ -705,8 +765,11 @@ def create_jellyfin_router() -> APIRouter:
         session: SessionDep,
         user_id: str | None = None,
         ParentId: str | None = None,
+        parentId: str | None = None,
         IncludeItemTypes: str | None = None,
+        includeItemTypes: str | None = None,
         Limit: int = 20,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         if user_id is not None:
             _resolve_target_user_id(user_id, user)
@@ -715,16 +778,19 @@ def create_jellyfin_router() -> APIRouter:
             user,
             keys,
             session,
-            parent_id=ParentId,
-            include_item_types=IncludeItemTypes or "Movie,Series,Episode,MusicAlbum,Book",
+            parent_id=ParentId or parentId,
+            include_item_types=IncludeItemTypes
+            or includeItemTypes
+            or "Movie,Series,Episode,MusicAlbum,Book",
             recursive=True,
             sort_by="DateCreated",
             sort_order="Descending",
             start_index=0,
-            limit=Limit,
+            limit=limit if limit is not None else Limit,
         )
         return list(result["Items"])
 
+    @router.get("/UserItems/Resume")
     @router.get("/Items/Resume")
     @router.get("/Users/{user_id}/Items/Resume")
     async def list_resume_items(
@@ -751,6 +817,36 @@ def create_jellyfin_router() -> APIRouter:
             start_index=0,
             limit=Limit,
             fields="MediaSources",
+        )
+
+    @router.get("/Suggestions")
+    async def get_suggestions(
+        request: Request,
+        user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+        user_id: str | None = None,
+        userId: str | None = None,
+        limit: int | None = None,
+        Limit: int | None = None,
+        type: Annotated[list[str] | None, Query()] = None,
+        Type: Annotated[list[str] | None, Query()] = None,
+    ) -> dict[str, Any]:
+        target_user_id = user_id or userId
+        if target_user_id is not None:
+            _resolve_target_user_id(target_user_id, user)
+        requested_types = Type or type or ["Movie", "Series"]
+        return await _query_items(
+            request,
+            user,
+            keys,
+            session,
+            include_item_types=",".join(requested_types),
+            recursive=True,
+            sort_by="DateCreated",
+            sort_order="Descending",
+            start_index=0,
+            limit=max(1, min(Limit or limit or 6, 100)),
         )
 
     @router.get("/Items/{item_id}")

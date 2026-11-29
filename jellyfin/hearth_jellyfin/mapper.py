@@ -176,6 +176,7 @@ def library_to_view_dto(library: Library, server_id: str) -> dict[str, Any]:
         "ImageTags": {},
         "BackdropImageTags": [],
         "UserData": {
+            "ItemId": library.id,
             "PlaybackPositionTicks": 0,
             "PlayCount": 0,
             "IsFavorite": False,
@@ -233,6 +234,17 @@ def build_media_sources(
     is_video = item.type in {"movie", "episode"}
     token_qs = f"&api_key={quote(token)}" if token else ""
 
+    def stream_defaults(is_subtitle: bool = False) -> dict[str, Any]:
+        # Required by Jellyfin's MediaStream DTO. Absent fields make the
+        # Kotlin SDK fail deserialization before the client can render items.
+        return {
+            "IsInterlaced": False,
+            "IsHearingImpaired": False,
+            "IsOriginal": False,
+            "IsTextSubtitleStream": is_subtitle,
+            "SupportsExternalStream": is_subtitle,
+        }
+
     for media_file in files:
         probe = _probe_from_file(media_file)
         container = (
@@ -247,6 +259,7 @@ def build_media_sources(
             if stream.codec_type == "video":
                 streams.append(
                     {
+                        **stream_defaults(),
                         "Codec": stream.codec_name or "h264",
                         "Language": stream.language,
                         "Title": stream.title,
@@ -264,6 +277,7 @@ def build_media_sources(
             elif stream.codec_type == "audio":
                 streams.append(
                     {
+                        **stream_defaults(),
                         "Codec": stream.codec_name or "aac",
                         "Language": stream.language,
                         "Title": stream.title,
@@ -280,6 +294,7 @@ def build_media_sources(
             elif stream.codec_type == "subtitle":
                 streams.append(
                     {
+                        **stream_defaults(is_subtitle=True),
                         "Codec": stream.codec_name or "subrip",
                         "Language": stream.language,
                         "Title": stream.title,
@@ -307,6 +322,7 @@ def build_media_sources(
                 lang = subtitle_language(media_file.path, sub_path)
                 streams.append(
                     {
+                        **stream_defaults(is_subtitle=True),
                         "Codec": sub_path.suffix.lstrip(".").lower() or "srt",
                         "Language": lang,
                         "Title": sub_path.stem,
@@ -358,6 +374,11 @@ def build_media_sources(
                 "RequiresClosing": False,
                 "RequiresLooping": False,
                 "SupportsProbing": True,
+                "ReadAtNativeFramerate": False,
+                "IgnoreDts": False,
+                "IgnoreIndex": False,
+                "GenPtsInput": False,
+                "HasSegments": False,
                 "MediaStreams": streams,
                 "Bitrate": media_file.bit_rate,
                 "DefaultAudioStreamIndex": next(
@@ -366,7 +387,7 @@ def build_media_sources(
                 ),
                 "DirectStreamUrl": direct_url,
                 "TranscodingUrl": transcode_url,
-                "TranscodingSubProtocol": "hls" if transcode_url else None,
+                "TranscodingSubProtocol": "hls",
                 "TranscodingContainer": "mp4" if transcode_url else None,
             }
         )
@@ -381,6 +402,7 @@ def user_data_dto(
 ) -> dict[str, Any]:
     """Build a Jellyfin UserItemDataDto."""
     data: dict[str, Any] = {
+        "ItemId": item_id,
         "PlaybackPositionTicks": ms_to_ticks(state.position_ms if state else 0),
         "PlayCount": state.play_count if state else 0,
         "IsFavorite": bool(state.favorite) if state else False,
@@ -536,6 +558,8 @@ def media_item_to_dto(
                 {
                     "StartPositionTicks": seconds_to_ticks(ch.get("start_seconds")) or 0,
                     "Name": ch.get("title") or f"Chapter {i + 1}",
+                    "ImageDateModified": format_jf_datetime(item.added_at)
+                    or "1970-01-01T00:00:00.0000000Z",
                 }
                 for i, ch in enumerate(chapters)
             ]
