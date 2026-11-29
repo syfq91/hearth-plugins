@@ -18,6 +18,21 @@ Hearth's installation key. They are not stored in plugin files, so they survive
 restarts and plugin relocation. Changing Hearth's installation key or a user's
 token version invalidates them.
 
+## Client compatibility
+
+This plugin exposes the Jellyfin API only. It does not serve the Jellyfin web
+client (`jellyfin-web`). Clients that render their own login UI and call the API
+directly can sign in to Hearth. Findroid (`dev.jdtech.jellyfin`) is one verified
+example.
+
+The official Jellyfin Android app (`org.jellyfin.mobile`, 2.x) is a WebView
+wrapper around the server's web client. It loads the server root, then expects
+a `main.<hash>.bundle.js` bundle to signal that the web client is ready. Hearth
+serves its own dashboard at that path, so the app never reaches its login form
+and reports "Connection cannot be established" after its startup timeout. The
+same failure occurs with other clients that require a server-hosted Jellyfin web
+client. Serving `jellyfin-web` from the server is required for those clients.
+
 ## Configuration
 
 An administrator can change these values in the Plugins page or through

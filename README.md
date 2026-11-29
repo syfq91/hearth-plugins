@@ -84,7 +84,7 @@ already installed with Hearth (`fastapi`, `pydantic`, `sqlalchemy`, `httpx`,
 | :--- | :--- | :--- | :--- |
 | [Simkl](simkl/README.md) | `org.hearth.plugins.simkl` | `scrobbler`, `api.router`, `task`, `scheduled` | Per-user watch-state sync and history import with Simkl. |
 | [OPDS Feed](opds/README.md) | `org.hearth.plugins.opds` | `api.router` | OPDS 1.2 catalog for books and comics with PSE page streaming and progression sync. |
-| [Jellyfin Compatibility](jellyfin/README.md) | `org.hearth.plugins.jellyfin` | `api.router` | Jellyfin-compatible API for libraries, playback, artwork, and user state. |
+| [Jellyfin Compatibility](jellyfin/README.md) | `org.hearth.plugins.jellyfin` | `api.router` | Jellyfin-compatible API for libraries, playback, artwork, and user state. API only; does not work with the official Jellyfin Android app, which requires a server-hosted Jellyfin web client. |
 
 Configuration, endpoints, and protocol details live in each plugin's README.
 
