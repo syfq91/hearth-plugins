@@ -58,6 +58,11 @@ hearth-plugins/
     plugin.json
     plugin.py
     hearth_opds/            # Internal helper package
+  jellyfin/                 # Jellyfin compatibility plugin
+    README.md
+    plugin.json
+    plugin.py
+    hearth_jellyfin/        # Internal helper package
   tests/
     unit/
     integration/
@@ -79,6 +84,7 @@ already installed with Hearth (`fastapi`, `pydantic`, `sqlalchemy`, `httpx`,
 | :--- | :--- | :--- | :--- |
 | [Simkl](simkl/README.md) | `org.hearth.plugins.simkl` | `scrobbler`, `api.router`, `task`, `scheduled` | Per-user watch-state sync and history import with Simkl. |
 | [OPDS Feed](opds/README.md) | `org.hearth.plugins.opds` | `api.router` | OPDS 1.2 catalog for books and comics with PSE page streaming and progression sync. |
+| [Jellyfin Compatibility](jellyfin/README.md) | `org.hearth.plugins.jellyfin` | `api.router` | Jellyfin-compatible API for libraries, playback, artwork, and user state. |
 
 Configuration, endpoints, and protocol details live in each plugin's README.
 

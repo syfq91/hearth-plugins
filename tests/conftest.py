@@ -17,7 +17,7 @@ from asgi_lifespan import LifespanManager
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PLUGIN_DIRS = (REPO_ROOT / "simkl", REPO_ROOT / "opds")
+PLUGIN_DIRS = (REPO_ROOT / "simkl", REPO_ROOT / "opds", REPO_ROOT / "jellyfin")
 HEARTH_ROOT = Path(os.environ.get("HEARTH_PATH", REPO_ROOT.parent / "hearth")).resolve()
 
 for path in (str(HEARTH_ROOT), *(str(directory) for directory in PLUGIN_DIRS)):

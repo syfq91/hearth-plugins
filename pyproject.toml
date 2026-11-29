@@ -27,4 +27,4 @@ line-length = 100
 select = ["E", "W", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["app", "hearth_opds", "hearth_simkl", "opds", "simkl"]
+known-first-party = ["app", "hearth_jellyfin", "hearth_opds", "hearth_simkl", "jellyfin", "opds", "simkl"]
