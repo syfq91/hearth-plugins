@@ -49,10 +49,12 @@ restarting the server.
 ```text
 hearth-plugins/
   simkl/                    # Simkl plugin directory discovered by Hearth
+    README.md               # Plugin-specific documentation
     plugin.json             # Manifest and configuration schema
     plugin.py               # Entrypoint class
     hearth_simkl/           # Internal helper package
   opds/                     # OPDS plugin directory discovered by Hearth
+    README.md
     plugin.json
     plugin.py
     hearth_opds/            # Internal helper package
@@ -75,38 +77,10 @@ already installed with Hearth (`fastapi`, `pydantic`, `sqlalchemy`, `httpx`,
 
 | Plugin | ID | Capability | Description |
 | :--- | :--- | :--- | :--- |
-| [Simkl](simkl/) | `org.hearth.plugins.simkl` | `scrobbler`, `api.router`, `task`, `scheduled` | Per-user watch-state sync and history import with Simkl. |
-| [OPDS Feed](opds/) | `org.hearth.plugins.opds` | `api.router` | OPDS 1.2 catalog for books and comics with PSE page streaming and progression sync. |
+| [Simkl](simkl/README.md) | `org.hearth.plugins.simkl` | `scrobbler`, `api.router`, `task`, `scheduled` | Per-user watch-state sync and history import with Simkl. |
+| [OPDS Feed](opds/README.md) | `org.hearth.plugins.opds` | `api.router` | OPDS 1.2 catalog for books and comics with PSE page streaming and progression sync. |
 
-### Simkl
-
-An administrator sets the Simkl AUTH V2 `client_id` and optional
-`client_secret` in plugin settings. Each user links an account from the Profile
-page with the Simkl PIN flow. Tokens and per-user settings live in Hearth's
-`settings` table, not in the plugin config.
-
-### OPDS feed
-
-Point an OPDS 1.x reader at `${baseUrl}/opds`. Every endpoint accepts HTTP Basic
-credentials for a Hearth account. Hearth access tokens (`Authorization: Bearer`)
-work too. A `401` response carries an OPDS Authentication Document.
-
-| Path | Purpose |
-| :--- | :--- |
-| `/opds` | Navigation feed |
-| `/opds/books` | Acquisition feed (`page`, `pageSize`, `sort`, `letter`, `favorite`, filters) |
-| `/opds/search?q={searchTerms}` | Search feed; `/opds/osd` is the OpenSearch description |
-| `/opds/cover/{id}`, `/opds/thumbnail/{id}` | Cover images |
-| `/opds/download/{id}?format=epub` | Book file |
-| `/opds/stream/{id}?page={pageNumber}&width={maxWidth}` | OPDS-PSE pages (cbz/cbr/PDF) |
-| `/opds/progression/{id}` | OPDS Progression GET/PUT |
-| `/opds/authentication.json` | OPDS Authentication Document |
-
-OPDS-PSE links declare `pse:count`, `pse:lastRead`, and `pse:lastReadDate` when
-Hearth has reading progress. Progression documents map to Hearth's per-user
-`BookProgress` percentages, locators, and device names. Both features are on by
-default and can be disabled in plugin settings. Set `public_url` when the server
-sits behind a reverse proxy so feed links use the external hostname.
+Configuration, endpoints, and protocol details live in each plugin's README.
 
 ## Adding a plugin
 
@@ -118,6 +92,7 @@ Create a directory at the repository root containing:
 - `plugin.py` — a class inheriting from the matching base class in
   `app.core.plugins.base` (`MetadataPlugin`, `NotificationPlugin`,
   `ApiAdapterPlugin`, `ScrobblerPlugin`, `TaskPlugin`, or `ScheduledPlugin`).
+- `README.md` — configuration, endpoints, and behavior for that plugin.
 - A helper package named for the plugin, if the plugin needs internal modules.
 
 Keep imports of internal modules absolute and unique (`from hearth_example.client
