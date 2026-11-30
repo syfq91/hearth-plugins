@@ -333,6 +333,68 @@ class SimklClient:
         ):
             logger.warning("Simkl could not resolve some synced items")
 
+    async def scrobble(
+        self,
+        token: SimklToken,
+        payload: dict[str, Any],
+        action: str,
+        *,
+        allow_rewatch: bool = False,
+        on_token_refreshed: Callable[[SimklToken], Awaitable[None]] | None = None,
+    ) -> tuple[int, dict[str, Any] | None, str | None]:
+        """Send one live playback update to ``/scrobble/{action}``.
+
+        Returns the HTTP status, Simkl's JSON body when present, and a parsed
+        ``Retry-After`` value. Callers interpret the status; this method only
+        speaks HTTP and renews a rejected token once.
+        """
+        path = f"/scrobble/{action}"
+        if action == "stop" and allow_rewatch:
+            path += "?allow_rewatch=yes"
+        response = await self._authorized(
+            "POST", path, token, on_token_refreshed, payload=payload
+        )
+        retry_after = response.headers.get("retry-after")
+        try:
+            cooldown = str(float(retry_after)) if retry_after else None
+        except ValueError:
+            cooldown = None
+        data = response.json() if response.content else None
+        return response.status_code, data if isinstance(data, dict) else None, cooldown
+
+    async def search_file(
+        self,
+        token: SimklToken,
+        file_name: str,
+        on_token_refreshed: Callable[[SimklToken], Awaitable[None]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Ask Simkl to identify an unmatched item from its file name."""
+        if not file_name:
+            return None
+        response = await self._authorized(
+            "POST",
+            "/search/file/",
+            token,
+            on_token_refreshed,
+            payload={"file": file_name},
+        )
+        if response.status_code >= 400:
+            raise SimklError(f"Simkl file search failed: {self._error_detail(response)}")
+        data = response.json() if response.content else None
+        return data if isinstance(data, dict) else None
+
+    async def get_user_settings(
+        self,
+        token: SimklToken,
+        on_token_refreshed: Callable[[SimklToken], Awaitable[None]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Read the linked Simkl account's public settings and plan."""
+        response = await self._authorized("GET", "/users/settings", token, on_token_refreshed)
+        if response.status_code >= 400:
+            raise SimklError(f"Simkl account lookup failed: {self._error_detail(response)}")
+        data = response.json() if response.content else None
+        return data if isinstance(data, dict) else None
+
     async def get_activities(
         self,
         token: SimklToken,

@@ -2,9 +2,10 @@
 
 Plugin ID: `org.hearth.plugins.simkl`
 
-Syncs Hearth watch state with Simkl per user. It pushes watched and unwatched
-events to Simkl and imports Simkl history back into Hearth. Capabilities:
-`scrobbler`, `api.router`, `task`, and `scheduled`.
+Syncs Hearth watch state with Simkl per user. It pushes live playback and
+watched marks to Simkl, imports Simkl history back into Hearth, and adds Simkl
+deep links to movie and series pages. Capabilities: `scrobbler`, `api.router`,
+`task`, `scheduled`, `notification`, and `external.url`.
 
 ## Administrator setup
 
@@ -27,11 +28,13 @@ user routes.
 Users link their own Simkl account from the Profile page. The plugin uses the
 Simkl device authorization flow: start a link, show the user code, then poll
 until the user approves. Tokens are stored per user, never in plugin config, so
-admin config endpoints and secret masking never expose them.
+admin config endpoints and secret masking never expose them. An administrator
+can manage any user's account by passing `?user_id=<id>`.
 
 | Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/simkl/status` | Whether the current user is linked |
+| `GET` | `/api/v1/simkl/account` | Linked Simkl name, ID and plan |
 | `POST` | `/api/v1/simkl/link/start` | Start a device link and return the PIN |
 | `POST` | `/api/v1/simkl/link/complete` | Poll once; returns `pending` with an interval while waiting |
 | `POST` | `/api/v1/simkl/link/cancel` | Discard a pending link |
@@ -41,7 +44,9 @@ admin config endpoints and secret masking never expose them.
 | `POST` | `/api/v1/simkl/import` | Queue a history import |
 | `POST` | `/api/v1/simkl/import/reset` | Reset import cursors and run a full import |
 | `POST` | `/api/v1/simkl/import/check` | Run an import check |
-| `GET` | `/api/v1/simkl/import/status` | Last import result and timestamps |
+| `GET` | `/api/v1/simkl/import/status` | Last import result, running flag and timestamps |
+| `POST` | `/api/v1/simkl/scrobble/{start,pause,stop}` | Explicit live playback update |
+| `POST` | `/api/v1/simkl/sync/playback` | Deprecated client alias for a start at 0% |
 
 ## Per-user settings
 
@@ -49,9 +54,10 @@ admin config endpoints and secret masking never expose them.
 
 | Field | Default | Effect |
 | :--- | :--- | :--- |
-| `scrobble_movies` | `true` | Push movie watch events |
-| `scrobble_shows` | `true` | Push series, season, and episode events |
+| `scrobble_movies` | `true` | Push movie playback and watches |
+| `scrobble_shows` | `true` | Push series, season and episode events |
 | `sync_watched_marks` | `true` | Mirror manual watched toggles |
+| `allow_rewatch` | `false` | Log completed rewatches (Simkl Pro/VIP) |
 | `min_length_minutes` | `5` | Skip items shorter than this |
 | `auto_import` | `false` | Enable scheduled history import |
 | `auto_import_hours` | `24` | Minimum hours between automatic imports |
@@ -62,6 +68,26 @@ carried through the durable `scrobble.plugin` job queue. HTTP 409 from Simkl is
 treated as an already-recorded watch. A rejected token is cleared so the user
 is asked to link again.
 
+## Live playback
+
+The plugin subscribes to Hearth's `playback.active`, `playback.paused` and
+`playback.stopped` events and sends Simkl `/scrobble/start`, `/scrobble/pause`
+and `/scrobble/stop` with playback progress. External clients can call the
+scrobble endpoints directly instead.
+
+- A stop at or above 80% marks the item watched on Simkl; an earlier stop only
+  saves the position, which appears in Simkl's Playback Progress Manager.
+- Seek jumps are debounced for three seconds so a run of skips is reported once
+  at the position the user settled on. An active start is refreshed every ten
+  minutes so "watching now" does not expire.
+- Calls are limited to one per second per user. A 429 or Simkl's 400 account
+  lock applies a cooldown; a terminal stop waits out short cooldowns rather
+  than being dropped.
+- When Simkl cannot match provider IDs, `/search/file` identifies the item by
+  file name and the result is reused for the rest of playback.
+- With `allow_rewatch`, a stop sends `allow_rewatch=yes`. A `pro_required`
+  answer switches the setting off automatically.
+
 ## History import
 
 The plugin implements both `task` and `scheduled`. A full import reads
@@ -69,6 +95,9 @@ The plugin implements both `task` and `scheduled`. A full import reads
 `activities.all` value as a watermark. Imports only mark items played; they
 never unmark an existing watch. When `auto_import` is on, the scheduler ticks
 every five minutes and queues a check at the user's configured interval.
+Incremental checks have a two-minute cooldown; `/import` and `/import/reset`
+always run. Status reports a `running` flag and a message while a job is in
+flight.
 
 State lives in Hearth's `settings` table under these keys:
 

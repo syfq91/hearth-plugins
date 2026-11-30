@@ -158,6 +158,7 @@ async def test_simkl_user_settings_api(api_client: httpx.AsyncClient) -> None:
         "scrobble_movies": True,
         "scrobble_shows": True,
         "sync_watched_marks": True,
+        "allow_rewatch": False,
         "min_length_minutes": 5,
         "auto_import": False,
         "auto_import_hours": 24,
@@ -274,3 +275,44 @@ async def test_cancel_pending_pin_login(
     complete_res = await api_client.post("/api/v1/simkl/link/complete", headers=headers)
     assert complete_res.status_code == 422
     assert complete_res.json()["error"]["code"] == "simkl_link_missing"
+
+
+@pytest.mark.asyncio
+async def test_simkl_live_and_account_api(api_client: httpx.AsyncClient) -> None:
+    """Scrobble and account routes work without a linked token."""
+    setup = await api_client.post("/api/v1/auth/setup", json=ADMIN)
+    assert setup.status_code == 201
+    headers = _bearer(setup.json())
+    config_res = await api_client.put(
+        f"/api/v1/plugins/{PLUGIN_ID}/config",
+        headers=headers,
+        json={"config": {"client_id": "simkl-client-id"}},
+    )
+    assert config_res.status_code == 200
+
+    account = await api_client.get("/api/v1/simkl/account", headers=headers)
+    assert account.status_code == 200
+    assert account.json() == {"id": None, "name": None, "plan": None, "legacy": False}
+
+    scrobble = await api_client.post(
+        "/api/v1/simkl/scrobble/start",
+        headers=headers,
+        json={"item_id": "missing-item", "progress": 10.0},
+    )
+    assert scrobble.status_code == 200
+    assert scrobble.json() == {"status": "start"}
+
+    legacy = await api_client.post(
+        "/api/v1/simkl/sync/playback",
+        headers=headers,
+        json={"item_id": "missing-item", "progress": 10.0},
+    )
+    assert legacy.status_code == 200
+    assert legacy.json() == {"status": "start"}
+
+    invalid = await api_client.post(
+        "/api/v1/simkl/scrobble/unknown",
+        headers=headers,
+        json={"item_id": "missing-item", "progress": 10.0},
+    )
+    assert invalid.status_code == 404

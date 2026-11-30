@@ -1,8 +1,8 @@
 {
   "id": "org.hearth.plugins.simkl",
   "name": "Simkl",
-  "version": "1.1.0",
-  "description": "Sync watch state with Simkl per user: push watched history and import Simkl history into Hearth.",
+  "version": "1.2.0",
+  "description": "Sync watch state with Simkl per user: live playback scrobbling, watched history, and history import.",
   "author": "Hearth Team",
   "category": "Scrobblers",
   "min_hearth_version": "1.0.0",
@@ -11,7 +11,9 @@
     "scrobbler",
     "api.router",
     "task",
-    "scheduled"
+    "scheduled",
+    "notification",
+    "external.url"
   ],
   "config_schema": {
     "title": "SimklConfig",

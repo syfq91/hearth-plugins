@@ -162,6 +162,7 @@ class SimklUserSettings:
     scrobble_movies: bool = True
     scrobble_shows: bool = True
     sync_watched_marks: bool = True
+    allow_rewatch: bool = False
     min_length_minutes: int = 5
     auto_import: bool = False
     auto_import_hours: int = 24
@@ -173,6 +174,7 @@ class SimklUserSettings:
             scrobble_movies=_as_bool(data.get("scrobble_movies"), True),
             scrobble_shows=_as_bool(data.get("scrobble_shows"), True),
             sync_watched_marks=_as_bool(data.get("sync_watched_marks"), True),
+            allow_rewatch=_as_bool(data.get("allow_rewatch"), False),
             min_length_minutes=_as_minutes(data.get("min_length_minutes"), 5),
             auto_import=_as_bool(data.get("auto_import"), False),
             auto_import_hours=_as_hours(data.get("auto_import_hours"), 24),
@@ -183,6 +185,7 @@ class SimklUserSettings:
             "scrobble_movies": self.scrobble_movies,
             "scrobble_shows": self.scrobble_shows,
             "sync_watched_marks": self.sync_watched_marks,
+            "allow_rewatch": self.allow_rewatch,
             "min_length_minutes": self.min_length_minutes,
             "auto_import": self.auto_import,
             "auto_import_hours": self.auto_import_hours,
@@ -299,6 +302,8 @@ class ImportState:
     cursor_anime: str = ""
     cursor_movies: str = ""
     cursor_account: str = ""
+    running: str = ""
+    message: str = ""
 
     @classmethod
     def from_payload(cls, data: dict[str, Any] | None) -> ImportState:
@@ -313,6 +318,8 @@ class ImportState:
             "cursor_anime",
             "cursor_movies",
             "cursor_account",
+            "running",
+            "message",
         )
         return cls(**{key: str(data.get(key) or "") for key in fields})
 
@@ -327,6 +334,8 @@ class ImportState:
             "cursor_anime": self.cursor_anime,
             "cursor_movies": self.cursor_movies,
             "cursor_account": self.cursor_account,
+            "running": self.running,
+            "message": self.message,
         }
 
 

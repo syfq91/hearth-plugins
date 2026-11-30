@@ -99,21 +99,44 @@ def _series() -> MediaItem:
     )
 
 
+def test_external_url_contribution(db_settings: Any, db_sessionmaker: Any) -> None:
+    plugin = SimklPlugin(_context(db_settings, db_sessionmaker), _manifest())
+    plugin.apply_configuration({"client_id": "cid"})
+    movie = plugin.get_external_urls(_movie())
+    assert movie == [
+        {
+            "name": "Simkl",
+            "url": (
+                "https://api.simkl.com/redirect?to=Simkl&client_id=cid&imdb=tt15239678"
+            ),
+        }
+    ]
+    assert plugin.get_external_urls(_series())[0]["url"].endswith("tmdb=100088")
+    track = MediaItem(id="x", type="track", title="t", sort_title="t")
+    assert plugin.get_external_urls(track) == []
+
+
 def test_manifest_declares_scrobbler_and_device_flow() -> None:
     manifest = _manifest()
     assert manifest.id == PLUGIN_ID
     assert "scrobbler" in manifest.capabilities
     assert "api.router" in manifest.capabilities
+    assert "notification" in manifest.capabilities
+    assert "external.url" in manifest.capabilities
     assert manifest.config_schema is not None
     assert manifest.config_schema["required"] == ["client_id"]
     assert manifest.config_schema["properties"]["client_secret"]["secret"] is True
 
 
 def test_simkl_ids_filters_and_normalizes() -> None:
-    assert simkl_ids({"simkl": "42", "imdb": "tt1", "tmdb": 7, "slug": "bad"}) == {
+    assert simkl_ids(
+        {"simkl": "42", "imdb": "tt1", "tmdb": 7, "slug": "bad", "netflix": "n-1"}
+    ) == {
         "simkl": 42,
         "imdb": "tt1",
         "tmdb": "7",
+        "slug": "bad",
+        "netflix": "n-1",
     }
     assert simkl_ids({"simkl": "not-a-number"}) == {}
     assert simkl_ids(None) == {}

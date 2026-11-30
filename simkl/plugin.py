@@ -16,9 +16,12 @@ from sqlalchemy import select
 from app.core.errors import ConflictError, ValidationError
 from app.core.plugins.base import (
     ApiAdapterPlugin,
+    ExternalUrlPlugin,
+    NotificationPlugin,
     PluginContext,
     ScheduledPlugin,
     ScrobblerPlugin,
+    ServerEvent,
     TaskPlugin,
 )
 from app.core.plugins.manifest import PluginManifest
@@ -37,6 +40,7 @@ from hearth_simkl.client import (
 from hearth_simkl.importer import apply_import, parse_date
 from hearth_simkl.mapping import build_history_payload
 from hearth_simkl.router import create_simkl_router
+from hearth_simkl.scrobble import LiveScrobbler
 from hearth_simkl.store import (
     SETTINGS_PREFIX,
     DeviceLink,
@@ -82,6 +86,8 @@ class SimklPlugin(
     ApiAdapterPlugin[SimklConfig],
     TaskPlugin[SimklConfig],
     ScheduledPlugin[SimklConfig],
+    NotificationPlugin[SimklConfig],
+    ExternalUrlPlugin[SimklConfig],
 ):
     """Sync Hearth watch state with each linked user's Simkl account."""
 
@@ -93,6 +99,7 @@ class SimklPlugin(
         self._client: SimklClient | None = None
         self._router: APIRouter | None = None
         self._user_locks: dict[str, asyncio.Lock] = {}
+        self._live: LiveScrobbler | None = None
 
     def _user_lock(self, user_id: str) -> asyncio.Lock:
         """Serialize one user's token refresh across concurrent worker jobs."""
@@ -107,6 +114,8 @@ class SimklPlugin(
         if self._client is not None:
             self.context.logger.debug("Simkl configuration updated; client will be rebuilt")
             self._client = None
+            if self._live is not None:
+                self._live.client = self._get_client()
 
     def _get_client(self) -> SimklClient:
         if self._client is None:
@@ -122,12 +131,62 @@ class SimklPlugin(
     async def initialize(self) -> None:
         if self.config is None:
             self.apply_configuration({})
-        self._get_client()
+        client = self._get_client()
+        if self._live is None:
+            self._live = LiveScrobbler(
+                self.context.sessionmaker, client, self.context.logger
+            )
+            await self._live.start()
+        else:
+            self._live.client = client
 
     async def dispose(self) -> None:
+        if self._live is not None:
+            await self._live.close()
+            self._live = None
         if self._client is not None:
             await self._client.close()
             self._client = None
+
+    async def on_event(self, event: ServerEvent) -> None:
+        """Forward Hearth playback events to the live scrobbler."""
+        if self._live is not None:
+            await self._live.on_event(event)
+
+    async def live_scrobble(
+        self, user_id: str, item_id: str, progress: float, action: str
+    ) -> None:
+        """Send an explicit play/pause/stop update from an API client."""
+        if self._live is None:
+            await self.initialize()
+        assert self._live is not None
+        await self._live.handle(user_id, item_id, progress, action)
+
+    async def account(self, user_id: str) -> dict[str, Any] | None:
+        """Read the user's linked Simkl account for the Profile page."""
+        if self._live is None:
+            await self.initialize()
+        assert self._live is not None
+        return await self._live.account(user_id)
+
+    def get_external_urls(self, item: Any) -> list[dict[str, str]]:
+        """Return a Simkl deep link when the item carries a usable provider id."""
+        ids = item.provider_ids if isinstance(getattr(item, "provider_ids", None), dict) else {}
+        if getattr(item, "type", None) not in ("movie", "series"):
+            return []
+        for key in ("imdb", "tmdb", "tvdb", "anidb", "anilist"):
+            value = ids.get(key)
+            if value not in (None, ""):
+                return [
+                    {
+                        "name": "Simkl",
+                        "url": (
+                            f"https://api.simkl.com/redirect?to=Simkl"
+                            f"&client_id={self.config.client_id}&{key}={value}"
+                        ),
+                    }
+                ]
+        return []
 
     def get_router(self) -> APIRouter:
         if self._router is None:
@@ -360,10 +419,13 @@ class SimklPlugin(
         return {
             "auto_import": settings.auto_import,
             "auto_import_hours": settings.auto_import_hours,
+            "running": bool(state.running),
+            "message": state.message or None,
             "last_import_at": state.last_import_at or None,
             "last_import_summary": state.last_import_summary or None,
             "full_import_at": state.full_import_at or None,
             "synced_at": state.synced_at or None,
+            "last_auto_run_at": state.last_auto_run_at or None,
         }
 
     async def import_history(
@@ -381,6 +443,10 @@ class SimklPlugin(
                 return {"status": "skipped", "reason": "not_linked"}
 
             state = await load_import_state(self.context.sessionmaker, user_id)
+            if not full and not reset and not scheduled:
+                last = parse_date(state.last_import_at)
+                if last is not None and datetime.now(UTC) - last < timedelta(minutes=2):
+                    return {"status": "skipped", "reason": "cooldown"}
             account = hashlib.sha256(
                 (token.refresh_token or token.access_token).encode("utf-8")
             ).hexdigest()
@@ -390,7 +456,13 @@ class SimklPlugin(
                 state = ImportState()
 
             now = _iso(datetime.now(UTC))
-            state = replace(state, cursor_account=account, last_import_at=now)
+            state = replace(
+                state,
+                cursor_account=account,
+                last_import_at=now,
+                running="1",
+                message="Importing Simkl history...",
+            )
             if scheduled:
                 state = replace(state, last_auto_run_at=now)
             await save_import_state(self.context.sessionmaker, user_id, state)
@@ -434,15 +506,35 @@ class SimklPlugin(
                         f"Marked {counts['marked']} items as played; "
                         f"{counts['already_played']} already played"
                     ),
+                    running="",
+                    message="",
                 )
                 await save_import_state(self.context.sessionmaker, user_id, state)
                 return {"status": "ok", **counts}
             except SimklAuthError:
                 await delete_token(self.context.sessionmaker, user_id)
-                state = replace(state, last_import_summary="Simkl login expired; link again")
+                state = replace(
+                    state,
+                    last_import_summary="Simkl login expired; link again",
+                    running="",
+                    message="Simkl login expired; link again",
+                )
                 await save_import_state(self.context.sessionmaker, user_id, state)
                 return {"status": "unlinked"}
             except SimklError as exc:
-                state = replace(state, last_import_summary=f"Import failed: {exc}")
+                state = replace(
+                    state,
+                    last_import_summary=f"Import failed: {exc}",
+                    running="",
+                    message=f"Import failed: {exc}",
+                )
+                await save_import_state(self.context.sessionmaker, user_id, state)
+                raise
+            except Exception:
+                state = replace(
+                    state,
+                    running="",
+                    message="Import stopped before it finished; run it again",
+                )
                 await save_import_state(self.context.sessionmaker, user_id, state)
                 raise
