@@ -1,8 +1,8 @@
 {
   "id": "org.hearth.plugins.opds",
   "name": "OPDS Feed",
-  "version": "1.0.0",
-  "description": "OPDS 1.2 catalog for Hearth books and comics, with OPDS-PSE page streaming and OPDS Progression sync.",
+  "version": "1.1.0",
+  "description": "OPDS 1.2 catalog for Hearth books and comics, with OPDS-PSE page streaming, OPDS Progression sync, and an optimized EPUB catalog.",
   "author": "Hearth Team",
   "category": "Catalog",
   "min_hearth_version": "1.0.0",
@@ -55,6 +55,28 @@
         "type": "string",
         "default": "",
         "description": "Optional external base URL for feed links when behind a reverse proxy."
+      },
+      "enable_optimized_epub": {
+        "title": "Enable Optimized EPUB Downloads",
+        "type": "boolean",
+        "default": false,
+        "description": "Expose the /opds/optimized catalog with on-demand EPUB image downscaling."
+      },
+      "optimized_max_image_size": {
+        "title": "Optimized EPUB Max Image Size (px)",
+        "type": "integer",
+        "default": 1600,
+        "minimum": 1,
+        "maximum": 4096,
+        "description": "Maximum length in pixels for the long edge of images in optimized EPUBs."
+      },
+      "optimized_image_quality": {
+        "title": "Optimized EPUB Image Quality",
+        "type": "integer",
+        "default": 82,
+        "minimum": 1,
+        "maximum": 89,
+        "description": "Encoding quality for downscaled EPUB images."
       }
     }
   }

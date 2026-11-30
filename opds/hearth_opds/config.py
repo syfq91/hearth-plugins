@@ -14,3 +14,6 @@ class OpdsConfig(BaseModel):
     enable_progression: bool = True
     max_page_width: int = Field(default=2000, ge=50, le=4096)
     public_url: str = ""
+    enable_optimized_epub: bool = False
+    optimized_max_image_size: int = Field(default=1600, ge=1, le=4096)
+    optimized_image_quality: int = Field(default=82, ge=1, le=89)

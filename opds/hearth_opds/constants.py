@@ -19,3 +19,10 @@ PROBLEM_MEDIA_TYPE = "application/problem+json"
 
 ERROR_REGISTRY = "https://registry.opds.io/error#"
 BASIC_AUTH_TYPE = "http://opds-spec.org/auth/basic"
+
+CATALOG_PATH = "/opds"
+OPTIMIZED_CATALOG_PATH = "/opds/optimized"
+OPTIMIZED_DOWNLOAD_PATH = "/opds/optimized/download/"
+EPUB_MEDIA_TYPE = "application/epub+zip"
+OPTIMIZED_LINK_TITLE = "Optimized EPUB (downscaled images)"
+OPTIMIZED_CACHE_VERSION = "v1"
