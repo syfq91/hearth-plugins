@@ -123,11 +123,12 @@ def unauthorized_response(base_url: str) -> JSONResponse:
     """Return a 401 carrying the required OPDS Authentication Document."""
     document_url = f"{base_url}/opds/authentication.json"
     headers = {
-        "WWW-Authenticate": 'Basic realm="Hearth OPDS"',
+        "WWW-Authenticate": 'Basic realm="Hearth OPDS", charset="UTF-8"',
         "Link": (
             f'<{document_url}>; rel="{AUTH_DOC_REL}"; '
             f'type="{AUTH_DOC_MEDIA_TYPE}"'
         ),
+        "Cache-Control": "no-store",
     }
     return JSONResponse(
         status_code=401,
@@ -281,5 +282,8 @@ def _rate_limited(retry_after: int) -> JSONResponse:
     return JSONResponse(
         status_code=429,
         content={"error": {"code": "rate_limited", "message": "Too many attempts"}},
-        headers={"Retry-After": str(max(1, retry_after))},
+        headers={
+            "Retry-After": str(max(1, retry_after)),
+            "Cache-Control": "no-store",
+        },
     )

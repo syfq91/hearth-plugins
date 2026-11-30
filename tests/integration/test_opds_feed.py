@@ -249,6 +249,25 @@ async def test_search_osd_download_and_cover(
     assert cover.headers["content-type"].startswith("image/jpeg")
 
 
+async def test_challenge_headers_and_rate_limit_hygiene(
+    api_client: httpx.AsyncClient,
+) -> None:
+    await _setup_admin(api_client)
+    challenge = await api_client.get("/opds")
+    assert challenge.status_code == 401
+    assert 'charset="UTF-8"' in challenge.headers["www-authenticate"]
+    assert challenge.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in challenge.headers
+
+    bad = {"Authorization": "Basic " + base64.b64encode(b"admin:wrong").decode("ascii")}
+    for _ in range(5):
+        assert (await api_client.get("/opds", headers=bad)).status_code == 401
+    limited = await api_client.get("/opds", headers=bad)
+    assert limited.status_code == 429
+    assert limited.headers["cache-control"] == "no-store"
+    assert "www-authenticate" not in limited.headers
+
+
 async def test_session_cookie_authenticates_later_requests(
     api_client: httpx.AsyncClient, comic_library: dict[str, Any]
 ) -> None:
