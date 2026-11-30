@@ -248,6 +248,27 @@ async def test_search_osd_download_and_cover(
     assert cover.headers["content-type"].startswith("image/jpeg")
 
 
+async def test_public_url_is_used_for_every_link(
+    api_client: httpx.AsyncClient, comic_library: dict[str, Any]
+) -> None:
+    await _setup_admin(api_client)
+    plugin = api_client._transport.app.state.plugin_manager.get_plugin(PLUGIN_ID)  # type: ignore[attr-defined]
+    plugin.apply_configuration({"public_url": "https://books.example/"})
+
+    response = await api_client.get("/opds/books?page=2&pageSize=1", headers=AUTH)
+    assert response.status_code == 200
+    feed = ET.fromstring(response.text)
+    links = {link.attrib["rel"]: link.attrib["href"] for link in feed.findall(f"{{{ATOM_NS}}}link")}
+    assert links["self"] == "https://books.example/opds/books?page=2&pageSize=1"
+    assert links["start"] == "https://books.example/opds"
+    assert links["previous"] == "https://books.example/opds/books?page=1&pageSize=1"
+
+    entry = feed.find(f"{{{ATOM_NS}}}entry")
+    if entry is not None:
+        for link in entry.findall(f"{{{ATOM_NS}}}link"):
+            assert link.attrib["href"].startswith("https://books.example/opds/")
+
+
 async def test_disabled_features_are_not_advertised(
     api_client: httpx.AsyncClient, comic_library: dict[str, Any]
 ) -> None:

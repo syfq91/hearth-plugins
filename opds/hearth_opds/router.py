@@ -68,13 +68,41 @@ def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def _forwarded(request: Request, header: str) -> str | None:
+    """Return the first value of a proxy header, or ``None`` when empty."""
+    value = request.headers.get(header, "").split(",")[0].strip()
+    return value or None
+
+
 def create_opds_router(plugin: OpdsPlugin) -> APIRouter:
     """Build the router mounted by Hearth at /opds."""
     router = APIRouter(prefix="/opds", tags=["opds"])
 
     def base_url(request: Request) -> str:
         configured = plugin.config.public_url.strip()
-        return configured.rstrip("/") if configured else str(request.base_url).rstrip("/")
+        if configured:
+            return configured.rstrip("/")
+        trusted = plugin.context.settings.trust_proxy_headers
+        scheme = (_forwarded(request, "x-forwarded-proto") if trusted else None) or (
+            request.url.scheme
+        )
+        host = (_forwarded(request, "x-forwarded-host") if trusted else None) or (
+            request.headers.get("host")
+        )
+        if host:
+            root_path = request.scope.get("root_path", "").rstrip("/")
+            return f"{scheme}://{host}{root_path}"
+        return str(request.base_url).rstrip("/")
+
+    def request_href(request: Request) -> str:
+        """Return this request's absolute URL on the catalog's canonical origin."""
+        base = base_url(request)
+        root_path = request.scope.get("root_path", "")
+        path = request.url.path
+        if root_path and path.startswith(root_path):
+            path = path[len(root_path) :] or "/"
+        query = request.url.query
+        return f"{base}{path}" + (f"?{query}" if query else "")
 
     async def authenticate(
         request: Request,
@@ -223,10 +251,9 @@ def create_opds_router(plugin: OpdsPlugin) -> APIRouter:
                 if media_file is None:
                     continue
                 counts[item.id] = await asyncio.to_thread(count_pages, Path(media_file.path))
-        self_href = str(request.url)
         feed = books_feed(
             base_url(request),
-            self_href,
+            request_href(request),
             title,
             items,
             progress,
