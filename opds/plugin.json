@@ -56,6 +56,14 @@
         "default": "",
         "description": "Optional external base URL for feed links when behind a reverse proxy."
       },
+      "session_cookie_days": {
+        "title": "Session Cookie Lifetime (days)",
+        "type": "integer",
+        "default": 7,
+        "minimum": 0,
+        "maximum": 365,
+        "description": "Lifetime of the signed OPDS session cookie. Set to 0 to disable the cookie."
+      },
       "enable_optimized_epub": {
         "title": "Enable Optimized EPUB Downloads",
         "type": "boolean",

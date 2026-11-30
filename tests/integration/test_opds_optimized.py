@@ -197,7 +197,7 @@ async def test_optimized_download_downscales_images_and_caches_result(
     )
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/epub+zip")
-    assert response.headers["cache-control"] == "public, max-age=604800"
+    assert response.headers["cache-control"] == "private, max-age=604800"
 
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
         with Image.open(io.BytesIO(archive.read("OEBPS/page.jpg"))) as image:

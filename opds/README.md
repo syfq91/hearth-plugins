@@ -15,8 +15,19 @@ tokens (`Authorization: Bearer`) work too. An unauthenticated request gets a
 `401` carrying an OPDS Authentication Document, which clients use to prompt for
 a username and password.
 
+After a successful login the plugin sets a signed `hearth_opds_session` cookie.
+Clients that keep cookies then stop re-sending Basic credentials on every cover
+or download request, and do not prompt again when a subrequest omits the header.
+The cookie is `HttpOnly`, `SameSite=Strict`, scoped to `/opds`, and signed with
+Hearth's JWT key. A password change bumps `token_version` and revokes it. Set
+`session_cookie_days` to `0` to disable it. Clients without a cookie jar still
+authenticate with Basic on each request.
+
 When Hearth sits behind a reverse proxy, set `public_url` in plugin settings to
-the external base URL. Feed links then use that host instead of the request host.
+the exact external URL the reader uses. Feed links then use that origin for
+every href, including `self`, `next` and `previous`. When
+`HEARTH_TRUST_PROXY_HEADERS` is on, the plugin also honors
+`X-Forwarded-Proto` and `X-Forwarded-Host`.
 
 ## Endpoints
 
@@ -117,7 +128,8 @@ endpoints return `404` when the feature is disabled.
 | `enable_page_streaming` | `true` | Expose PSE links and the stream endpoint |
 | `enable_progression` | `true` | Expose progression links and endpoints |
 | `max_page_width` | `2000` | Upper bound for streamed page width (50–4096) |
-| `public_url` | `""` | External base URL for feed links behind a proxy |
+| `public_url` | `""` | External base URL for every feed link behind a proxy |
+| `session_cookie_days` | `7` | Signed OPDS session cookie lifetime in days; `0` disables it (0–365) |
 | `enable_optimized_epub` | `false` | Enable the `/opds/optimized` catalog and EPUB downscaling |
 | `optimized_max_image_size` | `1600` | Long-edge limit for downscaled EPUB images (1–4096) |
 | `optimized_image_quality` | `82` | Encoding quality for downscaled EPUB images (1–89) |

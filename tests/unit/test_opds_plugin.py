@@ -54,6 +54,7 @@ def test_manifest_declares_api_router_and_feature_toggles() -> None:
     schema = manifest.config_schema or {}
     assert schema["properties"]["enable_page_streaming"]["default"] is True
     assert schema["properties"]["enable_progression"]["default"] is True
+    assert schema["properties"]["session_cookie_days"]["default"] == 7
 
 
 def test_plugin_applies_configuration() -> None:

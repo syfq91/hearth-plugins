@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.routing import APIRoute
 
 from app.api.v1.stream import stream_media_file
 from app.core.deps import (
@@ -21,7 +23,7 @@ from app.core.deps import (
 )
 from app.core.errors import NotFoundError
 from app.db.models import BookProgress, Image, User, UserItemState
-from hearth_opds.auth import authentication_document, resolve_user
+from hearth_opds.auth import SESSION_COOKIE_NAME, authentication_document, resolve_user
 from hearth_opds.catalog import (
     cover_image_id,
     find_book,
@@ -74,9 +76,47 @@ def _forwarded(request: Request, header: str) -> str | None:
     return value or None
 
 
+def _mark_private(response: Response) -> None:
+    """Keep authenticated responses out of shared caches."""
+    response.headers.setdefault("Cache-Control", "private, no-store")
+    vary = [part.strip() for part in response.headers.get("vary", "").split(",") if part.strip()]
+    lowered = {part.lower() for part in vary}
+    for name in ("Authorization", "Cookie"):
+        if name.lower() not in lowered:
+            vary.append(name)
+            lowered.add(name.lower())
+    response.headers["Vary"] = ", ".join(vary)
+
+
+class OpdsRoute(APIRoute):
+    """Attach the OPDS session cookie and private cache headers to responses."""
+
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        handler = super().get_route_handler()
+
+        async def with_session(request: Request) -> Response:
+            response = await handler(request)
+            cookie = getattr(request.state, "opds_session", None)
+            if cookie is not None and response.status_code < 400:
+                response.set_cookie(
+                    SESSION_COOKIE_NAME,
+                    cookie.token,
+                    max_age=cookie.max_age,
+                    path="/opds",
+                    httponly=True,
+                    secure=cookie.secure,
+                    samesite="strict",
+                )
+            if getattr(request.state, "opds_authenticated", False):
+                _mark_private(response)
+            return response
+
+        return with_session
+
+
 def create_opds_router(plugin: OpdsPlugin) -> APIRouter:
     """Build the router mounted by Hearth at /opds."""
-    router = APIRouter(prefix="/opds", tags=["opds"])
+    router = APIRouter(prefix="/opds", tags=["opds"], route_class=OpdsRoute)
 
     def base_url(request: Request) -> str:
         configured = plugin.config.public_url.strip()
@@ -111,7 +151,15 @@ def create_opds_router(plugin: OpdsPlugin) -> APIRouter:
         keys: KeysDep,
         limiter: LoginLimiterDep,
     ) -> User | Response:
-        return await resolve_user(request, session, settings, keys, limiter, base_url(request))
+        return await resolve_user(
+            request,
+            session,
+            settings,
+            keys,
+            limiter,
+            base_url(request),
+            session_days=plugin.config.session_cookie_days,
+        )
 
     def require_optimized() -> None:
         if not plugin.config.enable_optimized_epub:
@@ -968,7 +1016,7 @@ def create_opds_router(plugin: OpdsPlugin) -> APIRouter:
             result.path,
             media_type=EPUB_MEDIA_TYPE,
             filename=f"{book.title}.epub",
-            headers={"Cache-Control": "public, max-age=604800"},
+            headers={"Cache-Control": "private, max-age=604800"},
         )
 
     @router.get("/stream/{book_id}")

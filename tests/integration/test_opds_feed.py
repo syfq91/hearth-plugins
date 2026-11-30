@@ -26,6 +26,7 @@ from app.db.models import (
 from app.db.models import (
     Image as ImageModel,
 )
+from hearth_opds.auth import SESSION_COOKIE_NAME
 from hearth_opds.constants import ATOM_NS, PROGRESSION_REL, PSE_NS, PSE_REL
 
 PLUGIN_ID = "org.hearth.plugins.opds"
@@ -246,6 +247,45 @@ async def test_search_osd_download_and_cover(
     cover = await api_client.get("/opds/thumbnail/book-opds", headers=AUTH)
     assert cover.status_code == 200
     assert cover.headers["content-type"].startswith("image/jpeg")
+
+
+async def test_session_cookie_authenticates_later_requests(
+    api_client: httpx.AsyncClient, comic_library: dict[str, Any]
+) -> None:
+    await _setup_admin(api_client)
+    first = await api_client.get("/opds/books", headers=AUTH)
+    assert first.status_code == 200
+    cookie = first.headers["set-cookie"].lower()
+    assert SESSION_COOKIE_NAME in cookie
+    assert "httponly" in cookie
+    assert "samesite=strict" in cookie
+    assert "path=/opds" in cookie
+    assert first.headers["cache-control"] == "private, no-store"
+    assert "Cookie" in first.headers["vary"]
+    assert "Authorization" in first.headers["vary"]
+
+    authenticated_by_cookie = await api_client.get("/opds/books")
+    assert authenticated_by_cookie.status_code == 200
+
+    api_client.cookies.set(SESSION_COOKIE_NAME, "not-a-session")
+    tampered = await api_client.get("/opds/books")
+    assert tampered.status_code == 401
+    assert "set-cookie" not in tampered.headers
+
+    api_client.cookies.clear()
+    anonymous = await api_client.get("/opds/books")
+    assert anonymous.status_code == 401
+
+
+async def test_session_cookie_can_be_disabled(
+    api_client: httpx.AsyncClient, comic_library: dict[str, Any]
+) -> None:
+    await _setup_admin(api_client)
+    plugin = api_client._transport.app.state.plugin_manager.get_plugin(PLUGIN_ID)  # type: ignore[attr-defined]
+    plugin.apply_configuration({"session_cookie_days": 0})
+    response = await api_client.get("/opds/books", headers=AUTH)
+    assert response.status_code == 200
+    assert "set-cookie" not in response.headers
 
 
 async def test_public_url_is_used_for_every_link(
