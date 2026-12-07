@@ -44,6 +44,8 @@ from app.db.models import (
     MediaFile,
     MediaItem,
     Person,
+    Playlist,
+    PlaylistItem,
     Season,
     Series,
     Track,
@@ -82,6 +84,7 @@ from hearth_jellyfin.auth import (
 from hearth_jellyfin.config import JellyfinConfig
 from hearth_jellyfin.mapper import (
     build_media_sources,
+    format_jf_datetime,
     library_to_view_dto,
     media_item_to_dto,
     ticks_to_ms,
@@ -289,6 +292,9 @@ def create_jellyfin_router() -> APIRouter:
             "SupportsLibraryMonitor": True,
             "HasUpdateAvailable": False,
             "HasPendingRestart": False,
+            "IsShuttingDown": False,
+            "WebSocketPortNumber": request.url.port
+            or (443 if request.url.scheme == "https" else 80),
             "HearthVersion": __version__,
         }
 
@@ -484,6 +490,7 @@ def create_jellyfin_router() -> APIRouter:
         parent_id: str | None = None,
         include_item_types: str | None = None,
         exclude_item_types: str | None = None,
+        media_types: str | None = None,
         recursive: bool = False,
         sort_by: str | None = None,
         sort_order: str | None = None,
@@ -492,10 +499,23 @@ def create_jellyfin_router() -> APIRouter:
         search_term: str | None = None,
         filters: str | None = None,
         genres: str | None = None,
+        genre_ids: str | None = None,
         years: str | None = None,
         ids: str | None = None,
         fields: str | None = None,
+        is_played: bool | None = None,
+        is_favorite: bool | None = None,
+        person_ids: str | None = None,
+        studio_ids: str | None = None,
+        artist_ids: str | None = None,
+        album_ids: str | None = None,
+        name_starts_with: str | None = None,
+        is_missing: bool | None = None,
+        enable_total_record_count: bool = True,
     ) -> dict[str, Any]:
+        if is_missing is True:
+            return {"Items": [], "TotalRecordCount": 0, "StartIndex": start_index}
+
         cfg = _get_config(request)
         server_id = server_id_for_keys(keys)
         header = parse_jellyfin_auth_header(request)
@@ -565,9 +585,26 @@ def create_jellyfin_router() -> APIRouter:
         if excluded:
             stmt = stmt.where(MediaItem.type.notin_(excluded))
 
+        if media_types:
+            media_type_map = {
+                "video": ["movie", "episode"],
+                "audio": ["track"],
+                "book": ["book"],
+            }
+            mt_types: list[str] = []
+            for part in media_types.split(","):
+                mt_types.extend(media_type_map.get(part.strip().lower(), []))
+            if mt_types:
+                stmt = stmt.where(MediaItem.type.in_(mt_types))
+            else:
+                return {"Items": [], "TotalRecordCount": 0, "StartIndex": start_index}
+
         if search_term:
             term = f"%{search_term.strip()}%"
             stmt = stmt.where(MediaItem.title.ilike(term))
+
+        if name_starts_with:
+            stmt = stmt.where(MediaItem.title.ilike(f"{name_starts_with.strip()}%"))
 
         if years:
             year_vals = [int(y.strip()) for y in years.split(",") if y.strip().isdigit()]
@@ -587,27 +624,87 @@ def create_jellyfin_router() -> APIRouter:
                     )
                 )
 
+        if genre_ids:
+            gid_list = [g.strip() for g in genre_ids.replace("|", ",").split(",") if g.strip()]
+            if gid_list:
+                stmt = stmt.where(
+                    MediaItem.id.in_(
+                        select(ItemGenre.item_id).where(ItemGenre.genre_id.in_(gid_list))
+                    )
+                )
+
+        if person_ids:
+            pid_list = [p.strip() for p in person_ids.replace("|", ",").split(",") if p.strip()]
+            if pid_list:
+                stmt = stmt.where(
+                    MediaItem.id.in_(
+                        select(ItemPerson.item_id).where(ItemPerson.person_id.in_(pid_list))
+                    )
+                )
+
+        if studio_ids:
+            studio_names = [
+                s.strip().lower() for s in studio_ids.replace("|", ",").split(",") if s.strip()
+            ]
+            if studio_names:
+                stmt = stmt.where(
+                    MediaItem.id.in_(
+                        select(Series.item_id).where(func.lower(Series.network).in_(studio_names))
+                    )
+                )
+
+        if artist_ids:
+            aid_list = [a.strip() for a in artist_ids.replace("|", ",").split(",") if a.strip()]
+            if aid_list:
+                stmt = stmt.where(
+                    or_(
+                        MediaItem.id.in_(
+                            select(Album.item_id).where(Album.artist_id.in_(aid_list))
+                        ),
+                        MediaItem.id.in_(
+                            select(Track.item_id).where(Track.artist_id.in_(aid_list))
+                        ),
+                    )
+                )
+
+        if album_ids:
+            alid_list = [a.strip() for a in album_ids.replace("|", ",").split(",") if a.strip()]
+            if alid_list:
+                stmt = stmt.where(
+                    MediaItem.id.in_(select(Track.item_id).where(Track.album_id.in_(alid_list)))
+                )
+
         filter_set = {f.strip().lower() for f in (filters or "").split(",") if f.strip()}
-        if "isplayed" in filter_set:
-            stmt = stmt.join(
-                UserItemState,
-                (UserItemState.item_id == MediaItem.id) & (UserItemState.user_id == user.id),
-            ).where(UserItemState.played.is_(True))
-        elif "isunplayed" in filter_set:
+        want_played = (
+            True
+            if "isplayed" in filter_set
+            else (False if "isunplayed" in filter_set else is_played)
+        )
+        want_resumable = "isresumable" in filter_set
+        want_favorite = True if "isfavorite" in filter_set else is_favorite
+
+        if want_played is not None or want_resumable or want_favorite is not None:
             stmt = stmt.outerjoin(
                 UserItemState,
                 (UserItemState.item_id == MediaItem.id) & (UserItemState.user_id == user.id),
-            ).where(or_(UserItemState.played.is_(None), UserItemState.played.is_(False)))
-        elif "isresumable" in filter_set:
-            stmt = stmt.join(
-                UserItemState,
-                (UserItemState.item_id == MediaItem.id) & (UserItemState.user_id == user.id),
-            ).where(UserItemState.played.is_(False), UserItemState.position_ms > 0)
-        elif "isfavorite" in filter_set:
-            stmt = stmt.join(
-                UserItemState,
-                (UserItemState.item_id == MediaItem.id) & (UserItemState.user_id == user.id),
-            ).where(UserItemState.favorite.is_(True))
+            )
+            if want_played is True:
+                stmt = stmt.where(UserItemState.played.is_(True))
+            elif want_played is False:
+                stmt = stmt.where(
+                    or_(UserItemState.played.is_(None), UserItemState.played.is_(False))
+                )
+            if want_resumable:
+                stmt = stmt.where(
+                    or_(UserItemState.played.is_(None), UserItemState.played.is_(False)),
+                    UserItemState.position_ms > 0,
+                )
+            if want_favorite is True:
+                stmt = stmt.where(UserItemState.favorite.is_(True))
+            elif want_favorite is False:
+                stmt = stmt.where(
+                    or_(UserItemState.favorite.is_(None), UserItemState.favorite.is_(False))
+                )
 
         # Sorting
         descending = (sort_order or "").lower() == "descending"
@@ -648,6 +745,7 @@ def create_jellyfin_router() -> APIRouter:
             )
             for it in page
         ]
+        total = len(permitted) if enable_total_record_count else len(page)
         return {"Items": dtos, "TotalRecordCount": total, "StartIndex": start_index}
 
     @router.get("/Items")
@@ -687,6 +785,28 @@ def create_jellyfin_router() -> APIRouter:
         ids: str | None = None,
         Fields: str | None = None,
         fields: str | None = None,
+        MediaTypes: str | None = None,
+        mediaTypes: str | None = None,
+        IsPlayed: bool | None = None,
+        isPlayed: bool | None = None,
+        IsFavorite: bool | None = None,
+        isFavorite: bool | None = None,
+        PersonIds: str | None = None,
+        personIds: str | None = None,
+        StudioIds: str | None = None,
+        studioIds: str | None = None,
+        ArtistIds: str | None = None,
+        artistIds: str | None = None,
+        AlbumIds: str | None = None,
+        albumIds: str | None = None,
+        GenreIds: str | None = None,
+        genreIds: str | None = None,
+        NameStartsWith: str | None = None,
+        nameStartsWith: str | None = None,
+        IsMissing: bool | None = None,
+        isMissing: bool | None = None,
+        EnableTotalRecordCount: bool = True,
+        enableTotalRecordCount: bool | None = None,
     ) -> dict[str, Any]:
         target_user_id = user_id or userId
         if target_user_id is not None:
@@ -694,11 +814,24 @@ def create_jellyfin_router() -> APIRouter:
         parent = ParentId or parentId
         include_types = IncludeItemTypes or includeItemTypes
         exclude_types = ExcludeItemTypes or excludeItemTypes
+        media_type_val = MediaTypes or mediaTypes
         term = SearchTerm or searchTerm
         filter_value = Filters or filters
         genre_value = Genres or genres
+        genre_id_val = GenreIds or genreIds
         year_value = Years or years
         id_value = Ids or ids
+        person_id_val = PersonIds or personIds
+        studio_id_val = StudioIds or studioIds
+        artist_id_val = ArtistIds or artistIds
+        album_id_val = AlbumIds or albumIds
+        starts_with_val = NameStartsWith or nameStartsWith
+        played_val = isPlayed if isPlayed is not None else IsPlayed
+        fav_val = isFavorite if isFavorite is not None else IsFavorite
+        missing_val = isMissing if isMissing is not None else IsMissing
+        total_count_val = (
+            enableTotalRecordCount if enableTotalRecordCount is not None else EnableTotalRecordCount
+        )
         start = startIndex if startIndex is not None else StartIndex
         page_limit = limit if limit is not None else Limit
 
@@ -710,12 +843,22 @@ def create_jellyfin_router() -> APIRouter:
                 parent,
                 include_types,
                 exclude_types,
+                media_type_val,
                 Recursive or recursive,
                 term,
                 filter_value,
                 genre_value,
+                genre_id_val,
                 year_value,
                 id_value,
+                person_id_val,
+                studio_id_val,
+                artist_id_val,
+                album_id_val,
+                starts_with_val,
+                played_val is not None,
+                fav_val is not None,
+                missing_val is not None,
             )
         ):
             lib_ids = await _accessible_library_ids(session, user)
@@ -743,6 +886,7 @@ def create_jellyfin_router() -> APIRouter:
             parent_id=parent,
             include_item_types=include_types,
             exclude_item_types=exclude_types,
+            media_types=media_type_val,
             recursive=Recursive or recursive,
             sort_by=SortBy or sortBy,
             sort_order=SortOrder or sortOrder,
@@ -751,9 +895,19 @@ def create_jellyfin_router() -> APIRouter:
             search_term=term,
             filters=filter_value,
             genres=genre_value,
+            genre_ids=genre_id_val,
             years=year_value,
             ids=id_value,
             fields=Fields or fields,
+            is_played=played_val,
+            is_favorite=fav_val,
+            person_ids=person_id_val,
+            studio_ids=studio_id_val,
+            artist_ids=artist_id_val,
+            album_ids=album_id_val,
+            name_starts_with=starts_with_val,
+            is_missing=missing_val,
+            enable_total_record_count=total_count_val,
         )
 
     @router.get("/Items/Latest")
@@ -764,15 +918,21 @@ def create_jellyfin_router() -> APIRouter:
         keys: KeysDep,
         session: SessionDep,
         user_id: str | None = None,
+        userId: str | None = None,
         ParentId: str | None = None,
         parentId: str | None = None,
         IncludeItemTypes: str | None = None,
         includeItemTypes: str | None = None,
         Limit: int = 20,
         limit: int | None = None,
+        Fields: str | None = None,
+        fields: str | None = None,
+        IsPlayed: bool | None = None,
+        isPlayed: bool | None = None,
     ) -> list[dict[str, Any]]:
-        if user_id is not None:
-            _resolve_target_user_id(user_id, user)
+        target_user_id = user_id or userId
+        if target_user_id is not None:
+            _resolve_target_user_id(target_user_id, user)
         result = await _query_items(
             request,
             user,
@@ -787,6 +947,8 @@ def create_jellyfin_router() -> APIRouter:
             sort_order="Descending",
             start_index=0,
             limit=limit if limit is not None else Limit,
+            fields=Fields or fields,
+            is_played=isPlayed if isPlayed is not None else IsPlayed,
         )
         return list(result["Items"])
 
@@ -799,27 +961,48 @@ def create_jellyfin_router() -> APIRouter:
         keys: KeysDep,
         session: SessionDep,
         user_id: str | None = None,
+        userId: str | None = None,
         ParentId: str | None = None,
+        parentId: str | None = None,
+        StartIndex: int = 0,
+        startIndex: int | None = None,
         Limit: int = 12,
+        limit: int | None = None,
+        SearchTerm: str | None = None,
+        searchTerm: str | None = None,
+        MediaTypes: str | None = None,
+        mediaTypes: str | None = None,
+        IncludeItemTypes: str | None = None,
+        includeItemTypes: str | None = None,
+        ExcludeItemTypes: str | None = None,
+        excludeItemTypes: str | None = None,
+        Fields: str | None = None,
+        fields: str | None = None,
     ) -> dict[str, Any]:
-        if user_id is not None:
-            _resolve_target_user_id(user_id, user)
+        target_user_id = user_id or userId
+        if target_user_id is not None:
+            _resolve_target_user_id(target_user_id, user)
         return await _query_items(
             request,
             user,
             keys,
             session,
-            parent_id=ParentId,
+            parent_id=ParentId or parentId,
+            include_item_types=IncludeItemTypes or includeItemTypes,
+            exclude_item_types=ExcludeItemTypes or excludeItemTypes,
+            media_types=MediaTypes or mediaTypes,
             recursive=True,
             filters="IsResumable",
             sort_by="DateCreated",
             sort_order="Descending",
-            start_index=0,
-            limit=Limit,
-            fields="MediaSources",
+            start_index=startIndex if startIndex is not None else StartIndex,
+            limit=limit if limit is not None else Limit,
+            search_term=SearchTerm or searchTerm,
+            fields=Fields or fields or "MediaSources",
         )
 
     @router.get("/Suggestions")
+    @router.get("/Items/Suggestions")
     async def get_suggestions(
         request: Request,
         user: JellyfinUser,
@@ -848,6 +1031,118 @@ def create_jellyfin_router() -> APIRouter:
             start_index=0,
             limit=max(1, min(Limit or limit or 6, 100)),
         )
+
+    @router.get("/Items/Root")
+    async def get_root_folder(
+        user: JellyfinUser,
+        keys: KeysDep,
+    ) -> dict[str, Any]:
+        server_id = server_id_for_keys(keys)
+        return {
+            "Name": "Media",
+            "ServerId": server_id,
+            "Id": f"root-{user.id}",
+            "Type": "UserRootFolder",
+            "MediaType": "Unknown",
+            "IsFolder": True,
+        }
+
+    @router.get("/Items/Counts")
+    async def get_item_counts(
+        user: JellyfinUser,
+        session: SessionDep,
+    ) -> dict[str, int]:
+        lib_ids = await _accessible_library_ids(session, user)
+        counts = {
+            "MovieCount": 0,
+            "SeriesCount": 0,
+            "EpisodeCount": 0,
+            "ArtistCount": 0,
+            "ProgramCount": 0,
+            "TrailerCount": 0,
+            "SongCount": 0,
+            "AlbumCount": 0,
+            "MusicVideoCount": 0,
+            "BoxSetCount": 0,
+            "BookCount": 0,
+            "ItemCount": 0,
+        }
+        if not lib_ids:
+            return counts
+        items = list(
+            await session.scalars(select(MediaItem).where(MediaItem.library_id.in_(lib_ids)))
+        )
+        type_map = {
+            "movie": "MovieCount",
+            "series": "SeriesCount",
+            "episode": "EpisodeCount",
+            "artist": "ArtistCount",
+            "album": "AlbumCount",
+            "track": "SongCount",
+            "book": "BookCount",
+        }
+        for it in items:
+            if not is_rating_permitted(it.content_rating, user.max_rating):
+                continue
+            counts["ItemCount"] += 1
+            key = type_map.get(it.type)
+            if key:
+                counts[key] += 1
+        return counts
+
+    @router.get("/Items/Filters")
+    @router.get("/Items/Filters2")
+    async def get_query_filters(
+        user: JellyfinUser,
+        session: SessionDep,
+        ParentId: str | None = None,
+        parentId: str | None = None,
+    ) -> dict[str, Any]:
+        lib_ids = await _accessible_library_ids(session, user)
+        parent = ParentId or parentId
+        if parent:
+            lib_ids = [lid for lid in lib_ids if lid == parent]
+        if not lib_ids:
+            return {"Genres": [], "Tags": [], "OfficialRatings": [], "Years": []}
+
+        genre_rows = list(
+            await session.scalars(
+                select(Genre.name)
+                .join(ItemGenre, ItemGenre.genre_id == Genre.id)
+                .join(MediaItem, MediaItem.id == ItemGenre.item_id)
+                .where(MediaItem.library_id.in_(lib_ids))
+                .distinct()
+                .order_by(Genre.name.asc())
+            )
+        )
+        year_rows = list(
+            await session.scalars(
+                select(MediaItem.year)
+                .where(MediaItem.library_id.in_(lib_ids), MediaItem.year.is_not(None))
+                .distinct()
+                .order_by(MediaItem.year.asc())
+            )
+        )
+        rating_rows = list(
+            await session.scalars(
+                select(MediaItem.content_rating)
+                .where(
+                    MediaItem.library_id.in_(lib_ids),
+                    MediaItem.content_rating.is_not(None),
+                )
+                .distinct()
+                .order_by(MediaItem.content_rating.asc())
+            )
+        )
+        permitted_ratings = [
+            r for r in rating_rows if r and is_rating_permitted(r, user.max_rating)
+        ]
+        return {
+            "Genres": genre_rows,
+            "Tags": [],
+            "OfficialRatings": permitted_ratings,
+            "Years": year_rows,
+        }
 
     @router.get("/Items/{item_id}")
     @router.get("/Users/{user_id}/Items/{item_id}")
@@ -882,15 +1177,18 @@ def create_jellyfin_router() -> APIRouter:
             allow_transcoding=cfg.allow_transcoding,
         )
 
+    @router.get("/Items/{item_id}/SpecialFeatures")
+    @router.get("/Items/{item_id}/LocalTrailers")
     @router.get("/Users/{user_id}/Items/{item_id}/SpecialFeatures")
     @router.get("/Users/{user_id}/Items/{item_id}/LocalTrailers")
     async def item_extras_empty(
-        user_id: str,
         item_id: str,
         user: JellyfinUser,
         session: SessionDep,
+        user_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        _resolve_target_user_id(user_id, user)
+        if user_id is not None:
+            _resolve_target_user_id(user_id, user)
         await _load_authorized_item(session, user, item_id)
         return []
 
@@ -970,33 +1268,54 @@ def create_jellyfin_router() -> APIRouter:
         user: JellyfinUser,
         keys: KeysDep,
         session: SessionDep,
+        userId: str | None = None,
+        StartIndex: int = 0,
+        startIndex: int | None = None,
         Limit: int = 12,
+        limit: int | None = None,
         ParentId: str | None = None,
+        parentId: str | None = None,
+        SeriesId: str | None = None,
+        seriesId: str | None = None,
+        Fields: str | None = None,
+        fields: str | None = None,
+        EnableTotalRecordCount: bool = True,
+        enableTotalRecordCount: bool | None = None,
     ) -> dict[str, Any]:
+        if userId is not None:
+            _resolve_target_user_id(userId, user)
         cfg = _get_config(request)
         server_id = server_id_for_keys(keys)
         header = parse_jellyfin_auth_header(request)
         lib_ids = await _accessible_library_ids(session, user)
-        if ParentId:
-            lib_ids = [lid for lid in lib_ids if lid == ParentId]
+        parent_filter = ParentId or parentId
+        if parent_filter:
+            lib_ids = [lid for lid in lib_ids if lid == parent_filter]
+        start_idx = max(0, startIndex if startIndex is not None else StartIndex)
+        page_limit = max(1, min(limit if limit is not None else Limit, 100))
         if not lib_ids:
-            return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
+            return {"Items": [], "TotalRecordCount": 0, "StartIndex": start_idx}
 
         # Find episodes not yet played in accessible libraries, ordered by series + season + episode
+        ep_stmt = (
+            select(MediaItem)
+            .join(Episode, Episode.item_id == MediaItem.id)
+            .outerjoin(
+                UserItemState,
+                (UserItemState.item_id == MediaItem.id) & (UserItemState.user_id == user.id),
+            )
+            .where(
+                MediaItem.library_id.in_(lib_ids),
+                or_(UserItemState.played.is_(None), UserItemState.played.is_(False)),
+            )
+        )
+        target_series = SeriesId or seriesId
+        if target_series:
+            ep_stmt = ep_stmt.where(Episode.series_id == target_series)
+
         episodes = list(
             await session.scalars(
-                select(MediaItem)
-                .join(Episode, Episode.item_id == MediaItem.id)
-                .outerjoin(
-                    UserItemState,
-                    (UserItemState.item_id == MediaItem.id) & (UserItemState.user_id == user.id),
-                )
-                .where(
-                    MediaItem.library_id.in_(lib_ids),
-                    or_(UserItemState.played.is_(None), UserItemState.played.is_(False)),
-                )
-                .options(*_item_load_options())
-                .order_by(
+                ep_stmt.options(*_item_load_options()).order_by(
                     Episode.series_id.asc(),
                     Episode.season_number.asc(),
                     Episode.episode_number.asc(),
@@ -1013,10 +1332,10 @@ def create_jellyfin_router() -> APIRouter:
                 continue
             seen_series.add(ep.episode.series_id)
             next_episodes.append(ep)
-            if len(next_episodes) >= max(1, min(Limit, 100)):
-                break
 
-        states = await _load_states_map(session, user.id, [it.id for it in next_episodes])
+        total_count = len(next_episodes)
+        page = next_episodes[start_idx : start_idx + page_limit]
+        states = await _load_states_map(session, user.id, [it.id for it in page])
         dtos = [
             media_item_to_dto(
                 it,
@@ -1026,9 +1345,16 @@ def create_jellyfin_router() -> APIRouter:
                 token=header.token,
                 allow_transcoding=cfg.allow_transcoding,
             )
-            for it in next_episodes
+            for it in page
         ]
-        return {"Items": dtos, "TotalRecordCount": len(dtos), "StartIndex": 0}
+        use_total = (
+            enableTotalRecordCount if enableTotalRecordCount is not None else EnableTotalRecordCount
+        )
+        return {
+            "Items": dtos,
+            "TotalRecordCount": total_count if use_total else len(dtos),
+            "StartIndex": start_idx,
+        }
 
     # ------------------------------------------------------------------
     # Artists, Genres, Search Hints
@@ -1088,6 +1414,7 @@ def create_jellyfin_router() -> APIRouter:
                 "Id": g.id,
                 "ServerId": server_id,
                 "Type": "Genre",
+                "MediaType": "Unknown",
                 "IsFolder": True,
             }
             for g in rows
@@ -1101,16 +1428,46 @@ def create_jellyfin_router() -> APIRouter:
         keys: KeysDep,
         session: SessionDep,
         SearchTerm: str = "",
+        searchTerm: str | None = None,
+        StartIndex: int = 0,
+        startIndex: int | None = None,
         Limit: int = 20,
+        limit: int | None = None,
+        IncludeItemTypes: str | None = None,
+        includeItemTypes: str | None = None,
+        ExcludeItemTypes: str | None = None,
+        excludeItemTypes: str | None = None,
+        MediaTypes: str | None = None,
+        mediaTypes: str | None = None,
+        ParentId: str | None = None,
+        parentId: str | None = None,
+        IsMovie: bool | None = None,
+        isMovie: bool | None = None,
+        IsSeries: bool | None = None,
+        isSeries: bool | None = None,
     ) -> dict[str, Any]:
+        include_types = IncludeItemTypes or includeItemTypes
+        if not include_types:
+            flag_types: list[str] = []
+            if isMovie or IsMovie:
+                flag_types.append("Movie")
+            if isSeries or IsSeries:
+                flag_types.append("Series")
+            if flag_types:
+                include_types = ",".join(flag_types)
         res = await _query_items(
             request,
             user,
             keys,
             session,
-            search_term=SearchTerm,
+            parent_id=ParentId or parentId,
+            include_item_types=include_types,
+            exclude_item_types=ExcludeItemTypes or excludeItemTypes,
+            media_types=MediaTypes or mediaTypes,
+            search_term=searchTerm if searchTerm is not None else SearchTerm,
             recursive=True,
-            limit=Limit,
+            start_index=startIndex if startIndex is not None else StartIndex,
+            limit=limit if limit is not None else Limit,
         )
         hints = [
             {
@@ -1118,14 +1475,15 @@ def create_jellyfin_router() -> APIRouter:
                 "ItemId": it["Id"],
                 "Name": it["Name"],
                 "Type": it["Type"],
-                "MediaType": it.get("MediaType"),
+                "MediaType": it.get("MediaType") or "Unknown",
+                "Artists": it.get("Artists") or [],
                 "ProductionYear": it.get("ProductionYear"),
                 "PrimaryImageTag": it.get("ImageTags", {}).get("Primary"),
                 "RunTimeTicks": it.get("RunTimeTicks"),
             }
             for it in res["Items"]
         ]
-        return {"SearchHints": hints, "TotalRecordCount": len(hints)}
+        return {"SearchHints": hints, "TotalRecordCount": res["TotalRecordCount"]}
 
     # ------------------------------------------------------------------
     # Images
@@ -1133,6 +1491,8 @@ def create_jellyfin_router() -> APIRouter:
 
     @router.get("/Items/{item_id}/Images/{image_type}")
     @router.get("/Items/{item_id}/Images/{image_type}/{image_index}")
+    @router.head("/Items/{item_id}/Images/{image_type}")
+    @router.head("/Items/{item_id}/Images/{image_type}/{image_index}")
     async def get_item_image(
         item_id: str,
         image_type: str,
@@ -1207,15 +1567,73 @@ def create_jellyfin_router() -> APIRouter:
         request: Request,
         user: JellyfinUser,
         session: SessionDep,
+        MediaSourceId: str | None = None,
+        mediaSourceId: str | None = None,
+        AudioStreamIndex: int | None = None,
+        audioStreamIndex: int | None = None,
+        SubtitleStreamIndex: int | None = None,
+        subtitleStreamIndex: int | None = None,
+        EnableDirectPlay: bool | None = None,
+        enableDirectPlay: bool | None = None,
+        EnableDirectStream: bool | None = None,
+        enableDirectStream: bool | None = None,
+        EnableTranscoding: bool | None = None,
+        enableTranscoding: bool | None = None,
+        body: Annotated[dict[str, Any] | None, Body()] = None,
     ) -> dict[str, Any]:
         cfg = _get_config(request)
         header = parse_jellyfin_auth_header(request)
         item = await _load_authorized_item(session, user, item_id)
+        payload = body or {}
+
+        req_source_id = payload.get("MediaSourceId") or MediaSourceId or mediaSourceId
+        req_audio_idx = payload.get("AudioStreamIndex")
+        if req_audio_idx is None:
+            req_audio_idx = audioStreamIndex if audioStreamIndex is not None else AudioStreamIndex
+        req_sub_idx = payload.get("SubtitleStreamIndex")
+        if req_sub_idx is None:
+            req_sub_idx = (
+                subtitleStreamIndex if subtitleStreamIndex is not None else SubtitleStreamIndex
+            )
+        req_direct_play = payload.get("EnableDirectPlay")
+        if req_direct_play is None:
+            req_direct_play = enableDirectPlay if enableDirectPlay is not None else EnableDirectPlay
+        req_direct_stream = payload.get("EnableDirectStream")
+        if req_direct_stream is None:
+            req_direct_stream = (
+                enableDirectStream if enableDirectStream is not None else EnableDirectStream
+            )
+        req_transcode = payload.get("EnableTranscoding")
+        if req_transcode is None:
+            req_transcode = (
+                enableTranscoding if enableTranscoding is not None else EnableTranscoding
+            )
+
+        allow_transcode = cfg.allow_transcoding and user.allow_transcode
+        if req_transcode is False:
+            allow_transcode = False
+
         sources = build_media_sources(
             item,
             token=header.token,
-            allow_transcoding=cfg.allow_transcoding and user.allow_transcode,
+            allow_transcoding=allow_transcode,
         )
+        if req_source_id:
+            matching = [s for s in sources if s["Id"] == req_source_id]
+            if matching:
+                sources = matching
+
+        for src in sources:
+            if req_direct_play is False:
+                src["SupportsDirectPlay"] = False
+            if req_direct_stream is False:
+                src["SupportsDirectStream"] = False
+                src["DirectStreamUrl"] = None
+            if req_audio_idx is not None:
+                src["DefaultAudioStreamIndex"] = int(req_audio_idx)
+            if req_sub_idx is not None:
+                src["DefaultSubtitleStreamIndex"] = int(req_sub_idx)
+
         return {
             "MediaSources": sources,
             "PlaySessionId": f"jf-{item.id}",
@@ -1229,6 +1647,8 @@ def create_jellyfin_router() -> APIRouter:
     @router.get("/Audio/{item_id}/stream.{container}")
     @router.get("/Audio/{item_id}/universal")
     @router.head("/Audio/{item_id}/stream")
+    @router.head("/Audio/{item_id}/stream.{container}")
+    @router.head("/Audio/{item_id}/universal")
     async def stream_jellyfin_media(
         item_id: str,
         request: Request,
@@ -1332,16 +1752,17 @@ def create_jellyfin_router() -> APIRouter:
             status_code=status.HTTP_302_FOUND,
         )
 
-    @router.get("/Videos/{item_id}/{media_source_id}/Subtitles/{index}/{start_ticks}/Stream.vtt")
-    @router.get("/Videos/{item_id}/{media_source_id}/Subtitles/{index}/{start_ticks}/Stream.srt")
+    @router.get("/Videos/{item_id}/{media_source_id}/Subtitles/{index}/Stream.{fmt}")
+    @router.get("/Videos/{item_id}/{media_source_id}/Subtitles/{index}/{start_ticks}/Stream.{fmt}")
     async def get_jellyfin_subtitle(
         item_id: str,
         media_source_id: str,
         index: int,
-        start_ticks: int,
         user: JellyfinUser,
         settings: SettingsDep,
         session: SessionDep,
+        start_ticks: int = 0,
+        fmt: str = "vtt",
         subId: str | None = None,
     ) -> Response:
         item = await _load_authorized_item(session, user, item_id)
@@ -1358,6 +1779,9 @@ def create_jellyfin_router() -> APIRouter:
         if not path_is_within_roots(Path(media_file.path), roots):
             raise NotFoundError("Subtitle not found", code="subtitle_not_found")
 
+        target_fmt = fmt.lower().lstrip(".")
+        wants_srt = target_fmt == "srt"
+
         if subId:
             sub_ref = decode_subtitle_id(subId)
             if sub_ref is None or sub_ref.file_id != media_file.id:
@@ -1367,8 +1791,10 @@ def create_jellyfin_router() -> APIRouter:
                 raise NotFoundError("Subtitle not found", code="subtitle_not_found")
             raw_bytes = sub_path.read_bytes()
             text = decode_subtitle_bytes(raw_bytes)
-            fmt = sub_path.suffix.lstrip(".").lower() or "srt"
-            vtt = text if fmt == "vtt" else convert_to_webvtt(text, fmt)
+            src_suffix = sub_path.suffix.lower() or ".srt"
+            if wants_srt and src_suffix == ".srt":
+                return Response(content=text, media_type="application/x-subrip; charset=utf-8")
+            vtt = text if src_suffix == ".vtt" else convert_to_webvtt(text, src_suffix)
             return Response(content=vtt, media_type="text/vtt; charset=utf-8")
 
         probe_res = ProbeResult.model_validate(
@@ -1383,6 +1809,16 @@ def create_jellyfin_router() -> APIRouter:
         track = next((t for t in tracks if t.ordinal == ordinal), None)
         if track is None or ordinal is None:
             raise NotFoundError("Subtitle not found", code="subtitle_not_found")
+
+        if wants_srt:
+            extracted_srt = await extract_embedded_subtitle(
+                media_file.path,
+                track.ordinal,
+                "srt",
+            )
+            if not extracted_srt:
+                raise NotFoundError("Subtitle not found", code="subtitle_not_found")
+            return Response(content=extracted_srt, media_type="application/x-subrip; charset=utf-8")
 
         cache_dir = embedded_subtitle_cache_dir(
             settings.data_dir / "cache" / "subtitles",
@@ -1422,6 +1858,7 @@ def create_jellyfin_router() -> APIRouter:
         user: JellyfinUser,
     ) -> list[dict[str, Any]]:
         header = parse_jellyfin_auth_header(request)
+        activity_dt = format_jf_datetime(user.last_login_at or user.updated_at or utcnow())
         return [
             {
                 "Id": header.device_id,
@@ -1431,7 +1868,12 @@ def create_jellyfin_router() -> APIRouter:
                 "DeviceName": header.device,
                 "DeviceId": header.device_id,
                 "ApplicationVersion": header.version,
+                "LastActivityDate": activity_dt,
+                "LastPlaybackCheckIn": activity_dt,
                 "IsActive": True,
+                "SupportsMediaControl": False,
+                "SupportsRemoteControl": False,
+                "HasCustomDeviceName": False,
                 "PlayableMediaTypes": ["Audio", "Video"],
                 "SupportedCommands": [],
             }
@@ -1543,14 +1985,26 @@ def create_jellyfin_router() -> APIRouter:
             )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-    @router.post("/Users/{user_id}/PlayedItems/{item_id}")
-    async def mark_item_played(
-        user_id: str,
+    @router.get("/UserItems/{item_id}/UserData")
+    async def get_item_user_data(
         item_id: str,
         user: JellyfinUser,
         session: SessionDep,
     ) -> dict[str, Any]:
-        _resolve_target_user_id(user_id, user)
+        item = await _load_authorized_item(session, user, item_id)
+        state = await session.get(UserItemState, (user.id, item.id))
+        return user_data_dto(item.id, state)
+
+    @router.post("/UserPlayedItems/{item_id}")
+    @router.post("/Users/{user_id}/PlayedItems/{item_id}")
+    async def mark_item_played(
+        item_id: str,
+        user: JellyfinUser,
+        session: SessionDep,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        if user_id is not None:
+            _resolve_target_user_id(user_id, user)
         async with _STATE_LOCK:
             await session.rollback()
             await session.refresh(user)
@@ -1563,14 +2017,16 @@ def create_jellyfin_router() -> APIRouter:
             await session.commit()
             return user_data_dto(item.id, state)
 
+    @router.delete("/UserPlayedItems/{item_id}")
     @router.delete("/Users/{user_id}/PlayedItems/{item_id}")
     async def mark_item_unplayed(
-        user_id: str,
         item_id: str,
         user: JellyfinUser,
         session: SessionDep,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
-        _resolve_target_user_id(user_id, user)
+        if user_id is not None:
+            _resolve_target_user_id(user_id, user)
         async with _STATE_LOCK:
             await session.rollback()
             await session.refresh(user)
@@ -1581,14 +2037,16 @@ def create_jellyfin_router() -> APIRouter:
             await session.commit()
             return user_data_dto(item.id, state)
 
+    @router.post("/UserFavoriteItems/{item_id}")
     @router.post("/Users/{user_id}/FavoriteItems/{item_id}")
     async def mark_item_favorite(
-        user_id: str,
         item_id: str,
         user: JellyfinUser,
         session: SessionDep,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
-        _resolve_target_user_id(user_id, user)
+        if user_id is not None:
+            _resolve_target_user_id(user_id, user)
         async with _STATE_LOCK:
             await session.rollback()
             await session.refresh(user)
@@ -1598,14 +2056,16 @@ def create_jellyfin_router() -> APIRouter:
             await session.commit()
             return user_data_dto(item.id, state)
 
+    @router.delete("/UserFavoriteItems/{item_id}")
     @router.delete("/Users/{user_id}/FavoriteItems/{item_id}")
     async def unmark_item_favorite(
-        user_id: str,
         item_id: str,
         user: JellyfinUser,
         session: SessionDep,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
-        _resolve_target_user_id(user_id, user)
+        if user_id is not None:
+            _resolve_target_user_id(user_id, user)
         async with _STATE_LOCK:
             await session.rollback()
             await session.refresh(user)
@@ -1614,5 +2074,390 @@ def create_jellyfin_router() -> APIRouter:
             state.favorite = False
             await session.commit()
             return user_data_dto(item.id, state)
+
+    # ------------------------------------------------------------------
+    # Additional 12.4.0 Read / Browsing / Session Endpoints
+    # ------------------------------------------------------------------
+
+    @router.get("/GetUtcTime")
+    async def get_utc_time() -> dict[str, str]:
+        now_str = format_jf_datetime(utcnow()) or "1970-01-01T00:00:00.0000000Z"
+        return {
+            "RequestReceptionTime": now_str,
+            "ResponseTransmissionTime": now_str,
+        }
+
+    @router.get("/Users")
+    async def list_users(
+        user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+    ) -> list[dict[str, Any]]:
+        server_id = server_id_for_keys(keys)
+        if user.role == "admin":
+            users = list(await session.scalars(select(User).order_by(User.username.asc())))
+            return [user_to_dto(u, server_id) for u in users]
+        return [user_to_dto(user, server_id)]
+
+    @router.get("/Library/MediaFolders")
+    async def get_media_folders(
+        user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+    ) -> dict[str, Any]:
+        lib_ids = await _accessible_library_ids(session, user)
+        libs = (
+            list(
+                await session.scalars(
+                    select(Library).where(Library.id.in_(lib_ids)).order_by(Library.name.asc())
+                )
+            )
+            if lib_ids
+            else []
+        )
+        server_id = server_id_for_keys(keys)
+        items = [library_to_view_dto(lib, server_id) for lib in libs]
+        return {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
+
+    @router.get("/Items/{item_id}/Ancestors")
+    async def get_item_ancestors(
+        item_id: str,
+        user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+    ) -> list[dict[str, Any]]:
+        item = await _load_authorized_item(session, user, item_id)
+        server_id = server_id_for_keys(keys)
+        ancestors: list[dict[str, Any]] = []
+
+        if item.type == "episode" and item.episode:
+            if item.episode.season_id:
+                season_item = await session.scalar(
+                    select(MediaItem)
+                    .options(*_item_load_options())
+                    .where(MediaItem.id == item.episode.season_id)
+                )
+                if season_item is not None:
+                    ancestors.append(media_item_to_dto(season_item, server_id))
+            series_item = await session.scalar(
+                select(MediaItem)
+                .options(*_item_load_options())
+                .where(MediaItem.id == item.episode.series_id)
+            )
+            if series_item is not None:
+                ancestors.append(media_item_to_dto(series_item, server_id))
+        elif item.type == "season" and item.season:
+            series_item = await session.scalar(
+                select(MediaItem)
+                .options(*_item_load_options())
+                .where(MediaItem.id == item.season.series_id)
+            )
+            if series_item is not None:
+                ancestors.append(media_item_to_dto(series_item, server_id))
+        elif item.type == "track" and item.track:
+            if item.track.album_id:
+                album_item = await session.scalar(
+                    select(MediaItem)
+                    .options(*_item_load_options())
+                    .where(MediaItem.id == item.track.album_id)
+                )
+                if album_item is not None:
+                    ancestors.append(media_item_to_dto(album_item, server_id))
+            if item.track.artist_id:
+                artist_item = await session.scalar(
+                    select(MediaItem)
+                    .options(*_item_load_options())
+                    .where(MediaItem.id == item.track.artist_id)
+                )
+                if artist_item is not None:
+                    ancestors.append(media_item_to_dto(artist_item, server_id))
+        elif item.type == "album" and item.album and item.album.artist_id:
+            artist_item = await session.scalar(
+                select(MediaItem)
+                .options(*_item_load_options())
+                .where(MediaItem.id == item.album.artist_id)
+            )
+            if artist_item is not None:
+                ancestors.append(media_item_to_dto(artist_item, server_id))
+
+        lib = await session.get(Library, item.library_id)
+        if lib is not None:
+            ancestors.append(library_to_view_dto(lib, server_id))
+        return ancestors
+
+    @router.get("/Items/{item_id}/Download")
+    @router.get("/Items/{item_id}/File")
+    async def download_item_file(
+        item_id: str,
+        request: Request,
+        user: JellyfinUser,
+        settings: SettingsDep,
+        session: SessionDep,
+    ) -> Response:
+        item = await _load_authorized_item(session, user, item_id)
+        files = _item_files_for_playback(item)
+        if not files:
+            raise NotFoundError("Media file not found", code="file_not_found")
+        selected = files[0]
+        viewer = Viewer(user=user, item_id=item.id)
+        response = await stream_media_file(
+            selected.id,
+            request.method,
+            request.headers,
+            viewer,
+            settings.stream_chunk_bytes,
+            session,
+        )
+        if request.url.path.endswith("/Download"):
+            filename = Path(selected.path).name.replace('"', "")
+            response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return response
+
+    @router.get("/Items/{item_id}/Collections")
+    async def get_item_collections(
+        item_id: str,
+        user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+    ) -> list[dict[str, Any]]:
+        await _load_authorized_item(session, user, item_id)
+        server_id = server_id_for_keys(keys)
+        collections = list(
+            await session.scalars(
+                select(Collection)
+                .join(CollectionItem, CollectionItem.collection_id == Collection.id)
+                .where(CollectionItem.media_item_id == item_id)
+                .order_by(Collection.name.asc())
+            )
+        )
+        return [
+            {
+                "Name": c.name,
+                "Id": c.id,
+                "ServerId": server_id,
+                "Type": "BoxSet",
+                "MediaType": "Unknown",
+                "IsFolder": True,
+                "Overview": c.overview,
+            }
+            for c in collections
+        ]
+
+    @router.get("/Playlists/{playlist_id}")
+    async def get_playlist(
+        playlist_id: str,
+        user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+    ) -> dict[str, Any]:
+        playlist = await session.get(Playlist, playlist_id)
+        if playlist is None or (playlist.user_id != user.id and user.role != "admin"):
+            raise NotFoundError("Playlist not found", code="playlist_not_found")
+        return {
+            "Name": playlist.name,
+            "Id": playlist.id,
+            "ServerId": server_id_for_keys(keys),
+            "Type": "Playlist",
+            "MediaType": "Unknown",
+            "IsFolder": True,
+            "Overview": playlist.description,
+            "ChildCount": len(playlist.items),
+        }
+
+    @router.get("/Playlists/{playlist_id}/Items")
+    async def get_playlist_items(
+        playlist_id: str,
+        request: Request,
+        user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+        StartIndex: int = 0,
+        startIndex: int | None = None,
+        Limit: int = 100,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        playlist = await session.get(Playlist, playlist_id)
+        if playlist is None or (playlist.user_id != user.id and user.role != "admin"):
+            raise NotFoundError("Playlist not found", code="playlist_not_found")
+
+        cfg = _get_config(request)
+        server_id = server_id_for_keys(keys)
+        header = parse_jellyfin_auth_header(request)
+        lib_ids = set(await _accessible_library_ids(session, user))
+
+        rows = list(
+            await session.scalars(
+                select(MediaItem)
+                .join(PlaylistItem, PlaylistItem.item_id == MediaItem.id)
+                .where(PlaylistItem.playlist_id == playlist_id)
+                .options(*_item_load_options())
+                .order_by(PlaylistItem.position.asc())
+            )
+        )
+        permitted = [
+            it
+            for it in rows
+            if it.library_id in lib_ids and is_rating_permitted(it.content_rating, user.max_rating)
+        ]
+        start = max(0, startIndex if startIndex is not None else StartIndex)
+        page_limit = max(1, min(limit if limit is not None else Limit, 500))
+        page = permitted[start : start + page_limit]
+        states = await _load_states_map(session, user.id, [it.id for it in page])
+        dtos = [
+            media_item_to_dto(
+                it,
+                server_id,
+                user_state=states.get(it.id),
+                include_media_sources=True,
+                token=header.token,
+                allow_transcoding=cfg.allow_transcoding,
+            )
+            for it in page
+        ]
+        return {"Items": dtos, "TotalRecordCount": len(permitted), "StartIndex": start}
+
+    @router.get("/Persons")
+    async def list_persons(
+        user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+        SearchTerm: str | None = None,
+        searchTerm: str | None = None,
+        StartIndex: int = 0,
+        startIndex: int | None = None,
+        Limit: int = 100,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        lib_ids = await _accessible_library_ids(session, user)
+        start = max(0, startIndex if startIndex is not None else StartIndex)
+        page_limit = max(1, min(limit if limit is not None else Limit, 500))
+        if not lib_ids:
+            return {"Items": [], "TotalRecordCount": 0, "StartIndex": start}
+        stmt = (
+            select(Person)
+            .join(ItemPerson, ItemPerson.person_id == Person.id)
+            .join(MediaItem, MediaItem.id == ItemPerson.item_id)
+            .where(MediaItem.library_id.in_(lib_ids))
+            .distinct()
+            .order_by(Person.name.asc())
+        )
+        term = SearchTerm or searchTerm
+        if term:
+            stmt = stmt.where(Person.name.ilike(f"%{term.strip()}%"))
+        rows = list(await session.scalars(stmt))
+        server_id = server_id_for_keys(keys)
+        page = rows[start : start + page_limit]
+        items = [
+            {
+                "Name": p.name,
+                "Id": p.id,
+                "ServerId": server_id,
+                "Type": "Person",
+                "MediaType": "Unknown",
+                "IsFolder": True,
+            }
+            for p in page
+        ]
+        return {"Items": items, "TotalRecordCount": len(rows), "StartIndex": start}
+
+    @router.get("/Persons/{name}")
+    async def get_person_by_name(
+        name: str,
+        _user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+    ) -> dict[str, Any]:
+        person = await session.scalar(select(Person).where(func.lower(Person.name) == name.lower()))
+        if person is None:
+            raise NotFoundError("Person not found", code="person_not_found")
+        return {
+            "Name": person.name,
+            "Id": person.id,
+            "ServerId": server_id_for_keys(keys),
+            "Type": "Person",
+            "MediaType": "Unknown",
+            "IsFolder": True,
+        }
+
+    @router.get("/Genres/{genre_name}")
+    async def get_genre_by_name(
+        genre_name: str,
+        _user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+    ) -> dict[str, Any]:
+        genre = await session.scalar(
+            select(Genre).where(func.lower(Genre.name) == genre_name.lower())
+        )
+        if genre is None:
+            raise NotFoundError("Genre not found", code="genre_not_found")
+        return {
+            "Name": genre.name,
+            "Id": genre.id,
+            "ServerId": server_id_for_keys(keys),
+            "Type": "Genre",
+            "MediaType": "Unknown",
+            "IsFolder": True,
+        }
+
+    @router.get("/Years")
+    async def list_years(
+        user: JellyfinUser,
+        keys: KeysDep,
+        session: SessionDep,
+        StartIndex: int = 0,
+        startIndex: int | None = None,
+        Limit: int = 100,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        lib_ids = await _accessible_library_ids(session, user)
+        start = max(0, startIndex if startIndex is not None else StartIndex)
+        page_limit = max(1, min(limit if limit is not None else Limit, 500))
+        if not lib_ids:
+            return {"Items": [], "TotalRecordCount": 0, "StartIndex": start}
+        years = list(
+            await session.scalars(
+                select(MediaItem.year)
+                .where(MediaItem.library_id.in_(lib_ids), MediaItem.year.is_not(None))
+                .distinct()
+                .order_by(MediaItem.year.desc())
+            )
+        )
+        server_id = server_id_for_keys(keys)
+        page = years[start : start + page_limit]
+        items = [
+            {
+                "Name": str(y),
+                "Id": f"year-{y}",
+                "ServerId": server_id,
+                "Type": "Year",
+                "MediaType": "Unknown",
+                "IsFolder": True,
+                "ProductionYear": y,
+            }
+            for y in page
+        ]
+        return {"Items": items, "TotalRecordCount": len(years), "StartIndex": start}
+
+    @router.get("/Years/{year}")
+    async def get_year(
+        year: int,
+        _user: JellyfinUser,
+        keys: KeysDep,
+    ) -> dict[str, Any]:
+        return {
+            "Name": str(year),
+            "Id": f"year-{year}",
+            "ServerId": server_id_for_keys(keys),
+            "Type": "Year",
+            "MediaType": "Unknown",
+            "IsFolder": True,
+            "ProductionYear": year,
+        }
+
+    @router.post("/Sessions/Playing/Ping", status_code=status.HTTP_204_NO_CONTENT)
+    @router.post("/Sessions/Viewing", status_code=status.HTTP_204_NO_CONTENT)
+    async def sessions_ping_or_viewing(_user: JellyfinUser) -> Response:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     return router

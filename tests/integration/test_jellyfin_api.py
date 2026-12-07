@@ -354,12 +354,8 @@ async def test_jellyfin_native_client_compat_endpoints(
                         partial_hash="native-compat",
                         container="mp4",
                         streams_json={
-                            "streams": [
-                                {"index": 0, "codec_type": "video", "codec_name": "h264"}
-                            ],
-                            "chapters": [
-                                {"index": 0, "start_seconds": 0, "title": "Chapter 1"}
-                            ],
+                            "streams": [{"index": 0, "codec_type": "video", "codec_name": "h264"}],
+                            "chapters": [{"index": 0, "start_seconds": 0, "title": "Chapter 1"}],
                         },
                     )
                 ],
@@ -403,9 +399,7 @@ async def test_jellyfin_native_client_compat_endpoints(
     assert any(item["Name"] == "Inception" for item in suggestions_res.json()["Items"])
 
     # Native SDKs require these MediaStream booleans on every stream.
-    playback_res = await api_client.post(
-        f"/Items/{item_id}/PlaybackInfo", headers=headers, json={}
-    )
+    playback_res = await api_client.post(f"/Items/{item_id}/PlaybackInfo", headers=headers, json={})
     assert playback_res.status_code == 200
     for source in playback_res.json()["MediaSources"]:
         assert {
@@ -431,3 +425,284 @@ async def test_jellyfin_native_client_compat_endpoints(
     assert any(view.get("CollectionType") == "movies" for view in views_res.json()["Items"])
     for view in views_res.json()["Items"]:
         assert view["UserData"]["ItemId"] == view["Id"]
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_12_4_routes_filters_subtitles_and_browsing(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    from app.db.models import Genre, ItemGenre, ItemPerson, Person, Playlist, PlaylistItem
+    from app.services.subtitles import encode_subtitle_id
+
+    await _setup_admin(api_client)
+    movies_lib_id, movies_root = await _create_library(
+        db_settings, db_sessionmaker, "movies12", "movie"
+    )
+    tv_lib_id, _ = await _create_library(db_settings, db_sessionmaker, "tv12", "tv")
+
+    video_path = movies_root / "Dune (2021).mp4"
+    video_bytes = b"0123456789ABCDEF" * 4
+    video_path.write_bytes(video_bytes)
+    srt_path = movies_root / "Dune (2021).en.srt"
+    srt_content = "1\n00:00:01,000 --> 00:00:03,000\nHello Arrakis\n"
+    srt_path.write_text(srt_content, encoding="utf-8")
+
+    poster_path = db_settings.images_dir / "dune_poster.png"
+    poster_path.parent.mkdir(parents=True, exist_ok=True)
+    PilImage.new("RGB", (64, 96), color=(10, 20, 30)).save(poster_path)
+
+    async with db_sessionmaker() as session:
+        movie_id = uuid.uuid4().hex
+        file_id = uuid.uuid4().hex
+        genre_id = uuid.uuid4().hex
+        person_id = uuid.uuid4().hex
+        series_id = uuid.uuid4().hex
+        season_id = uuid.uuid4().hex
+        ep_id = uuid.uuid4().hex
+        playlist_id = uuid.uuid4().hex
+
+        admin_user_id = (
+            await session.execute(__import__("sqlalchemy").text("SELECT id FROM users LIMIT 1"))
+        ).scalar_one()
+
+        genre = Genre(id=genre_id, name="Sci-Fi")
+        person = Person(id=person_id, name="Denis Villeneuve")
+        movie_item = MediaItem(
+            id=movie_id,
+            library_id=movies_lib_id,
+            type="movie",
+            title="Dune",
+            sort_title=sort_title("Dune"),
+            year=2021,
+            content_rating="PG-13",
+            movie=Movie(item_id=movie_id),
+            files=[
+                MediaFile(
+                    id=file_id,
+                    item_id=movie_id,
+                    path=str(video_path),
+                    size_bytes=len(video_bytes),
+                    mtime=1.0,
+                    partial_hash="dune-hash",
+                    container="mp4",
+                    sidecar_subtitles=True,
+                )
+            ],
+            images=[
+                ImageModel(
+                    id=uuid.uuid4().hex,
+                    item_id=movie_id,
+                    kind="poster",
+                    local_path=str(poster_path),
+                    width=64,
+                    height=96,
+                    is_primary=True,
+                )
+            ],
+        )
+        series_item = MediaItem(
+            id=series_id,
+            library_id=tv_lib_id,
+            type="series",
+            title="Foundation",
+            sort_title=sort_title("Foundation"),
+            series=Series(item_id=series_id, status="continuing"),
+        )
+        season_item = MediaItem(
+            id=season_id,
+            library_id=tv_lib_id,
+            type="season",
+            title="Season 1",
+            sort_title=sort_title("Season 1"),
+            season=Season(item_id=season_id, series_id=series_id, season_number=1),
+        )
+        ep_item = MediaItem(
+            id=ep_id,
+            library_id=tv_lib_id,
+            type="episode",
+            title="The Emperor's Peace",
+            sort_title=sort_title("The Emperor's Peace"),
+            episode=Episode(
+                item_id=ep_id,
+                series_id=series_id,
+                season_id=season_id,
+                season_number=1,
+                episode_number=1,
+            ),
+        )
+        playlist = Playlist(id=playlist_id, user_id=admin_user_id, name="Sci-Fi Picks")
+        session.add_all(
+            [
+                genre,
+                person,
+                movie_item,
+                series_item,
+                season_item,
+                ep_item,
+                playlist,
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                ItemGenre(item_id=movie_id, genre_id=genre_id),
+                ItemPerson(item_id=movie_id, person_id=person_id, role="director", ordering=0),
+                PlaylistItem(
+                    id=uuid.uuid4().hex, playlist_id=playlist_id, item_id=movie_id, position=0
+                ),
+            ]
+        )
+        await session.commit()
+
+    login_res = await api_client.post(
+        "/Users/AuthenticateByName",
+        headers={
+            "X-Emby-Authorization": (
+                'MediaBrowser Client="Swiftfin", Device="iPad", DeviceId="ipad-1", Version="1.0"'
+            )
+        },
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login_res.status_code == 200
+    headers = {"X-Emby-Token": login_res.json()["AccessToken"]}
+
+    # System & Time & Sessions
+    utc_res = await api_client.get("/GetUtcTime")
+    assert utc_res.status_code == 200
+    assert "RequestReceptionTime" in utc_res.json()
+
+    sys_info = await api_client.get("/System/Info", headers=headers)
+    assert sys_info.status_code == 200
+    assert sys_info.json()["IsShuttingDown"] is False
+    assert isinstance(sys_info.json()["WebSocketPortNumber"], int)
+
+    sessions_res = await api_client.get("/Sessions", headers=headers)
+    assert sessions_res.status_code == 200
+    assert {
+        "LastActivityDate",
+        "LastPlaybackCheckIn",
+        "SupportsMediaControl",
+        "SupportsRemoteControl",
+        "HasCustomDeviceName",
+    }.issubset(sessions_res.json()[0])
+
+    # Modern 12.4.0 UserData, Suggestions, Extras
+    fav_res = await api_client.post(f"/UserFavoriteItems/{movie_id}", headers=headers)
+    assert fav_res.status_code == 200 and fav_res.json()["IsFavorite"] is True
+
+    played_res = await api_client.post(f"/UserPlayedItems/{movie_id}", headers=headers)
+    assert played_res.status_code == 200 and played_res.json()["Played"] is True
+
+    ud_res = await api_client.get(f"/UserItems/{movie_id}/UserData", headers=headers)
+    assert ud_res.status_code == 200
+    assert ud_res.json()["Played"] is True and ud_res.json()["IsFavorite"] is True
+
+    sugg_res = await api_client.get("/Items/Suggestions", headers=headers)
+    assert sugg_res.status_code == 200
+    assert any(it["Id"] == movie_id for it in sugg_res.json()["Items"])
+
+    assert (
+        await api_client.get(f"/Items/{movie_id}/SpecialFeatures", headers=headers)
+    ).json() == []
+    assert (await api_client.get(f"/Items/{movie_id}/LocalTrailers", headers=headers)).json() == []
+
+    # Filters on /Items & /Shows/NextUp?seriesId=...
+    by_person = await api_client.get(
+        "/Items", headers=headers, params={"Recursive": "true", "personIds": person_id}
+    )
+    assert [it["Id"] for it in by_person.json()["Items"]] == [movie_id]
+
+    by_played = await api_client.get(
+        "/Items",
+        headers=headers,
+        params={"Recursive": "true", "isPlayed": "true", "mediaTypes": "Video"},
+    )
+    assert [it["Id"] for it in by_played.json()["Items"]] == [movie_id]
+
+    next_up = await api_client.get("/Shows/NextUp", headers=headers, params={"seriesId": series_id})
+    assert [it["Id"] for it in next_up.json()["Items"]] == [ep_id]
+
+    # SearchHints non-nullable fields
+    hints_res = await api_client.get(
+        "/Search/Hints", headers=headers, params={"SearchTerm": "Foundation"}
+    )
+    assert hints_res.status_code == 200
+    hint = hints_res.json()["SearchHints"][0]
+    assert hint["Artists"] == []
+    assert hint["MediaType"] == "Unknown"
+
+    # PlaybackInfo body options
+    pb_res = await api_client.post(
+        f"/Items/{movie_id}/PlaybackInfo",
+        headers=headers,
+        json={"EnableTranscoding": False, "EnableDirectPlay": False, "AudioStreamIndex": 2},
+    )
+    assert pb_res.status_code == 200
+    src = pb_res.json()["MediaSources"][0]
+    assert src["SupportsTranscoding"] is False
+    assert src["SupportsDirectPlay"] is False
+    assert src["DefaultAudioStreamIndex"] == 2
+
+    # Subtitle Stream.srt (actual SRT) and Stream.vtt without start_ticks
+    sub_id = encode_subtitle_id(file_id, srt_path.name)
+    srt_res = await api_client.get(
+        f"/Videos/{movie_id}/{file_id}/Subtitles/0/Stream.srt",
+        headers=headers,
+        params={"subId": sub_id},
+    )
+    assert srt_res.status_code == 200
+    assert "application/x-subrip" in srt_res.headers["content-type"]
+    assert "Hello Arrakis" in srt_res.text
+
+    vtt_res = await api_client.get(
+        f"/Videos/{movie_id}/{file_id}/Subtitles/0/Stream.vtt",
+        headers=headers,
+        params={"subId": sub_id},
+    )
+    assert vtt_res.status_code == 200
+    assert vtt_res.text.startswith("WEBVTT")
+
+    # HEAD on Audio & Images
+    assert (
+        await api_client.head(f"/Audio/{movie_id}/stream.mp3", headers=headers)
+    ).status_code == 200
+    assert (
+        await api_client.head(f"/Audio/{movie_id}/universal", headers=headers)
+    ).status_code == 200
+    assert (
+        await api_client.head(f"/Items/{movie_id}/Images/Primary", headers=headers)
+    ).status_code == 200
+
+    # Counts, Filters2, Root, MediaFolders, Ancestors, Download, Persons, Years, Playlists
+    counts_res = await api_client.get("/Items/Counts", headers=headers)
+    assert counts_res.status_code == 200 and counts_res.json()["MovieCount"] == 1
+
+    filters_res = await api_client.get("/Items/Filters2", headers=headers)
+    assert filters_res.status_code == 200
+    assert "Sci-Fi" in filters_res.json()["Genres"]
+    assert 2021 in filters_res.json()["Years"]
+
+    assert (await api_client.get("/Items/Root", headers=headers)).json()["Type"] == "UserRootFolder"
+    assert (
+        len((await api_client.get("/Library/MediaFolders", headers=headers)).json()["Items"]) == 2
+    )
+
+    anc_res = await api_client.get(f"/Items/{ep_id}/Ancestors", headers=headers)
+    assert [a["Id"] for a in anc_res.json()] == [season_id, series_id, tv_lib_id]
+
+    dl_res = await api_client.get(f"/Items/{movie_id}/Download", headers=headers)
+    assert dl_res.status_code == 200
+    assert "attachment" in dl_res.headers["content-disposition"]
+    assert dl_res.content == video_bytes
+
+    assert (await api_client.get("/Persons", headers=headers)).json()["TotalRecordCount"] == 1
+    assert (await api_client.get("/Years", headers=headers)).json()["Items"][0][
+        "ProductionYear"
+    ] == 2021
+    assert (await api_client.get("/Genres/Sci-Fi", headers=headers)).json()["Name"] == "Sci-Fi"
+
+    pl_res = await api_client.get(f"/Playlists/{playlist_id}/Items", headers=headers)
+    assert pl_res.status_code == 200 and pl_res.json()["Items"][0]["Id"] == movie_id
+    assert (await api_client.post("/Sessions/Playing/Ping", headers=headers)).status_code == 204

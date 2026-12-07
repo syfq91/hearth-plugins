@@ -136,9 +136,12 @@ def user_to_dto(user: User, server_id: str) -> dict[str, Any]:
             "EnableVideoPlaybackTranscoding": user.allow_transcode,
             "EnablePlaybackRemuxing": True,
             "ForceRemoteSourceTranscoding": False,
+            "EnableCollectionManagement": is_admin,
             "EnableContentDeletion": False,
             "EnableContentDeletionFromFolders": [],
             "EnableContentDownloading": True,
+            "EnableLyricManagement": False,
+            "EnableSubtitleManagement": False,
             "EnableSyncTranscoding": True,
             "EnableMediaConversion": False,
             "EnabledDevices": [],
@@ -171,6 +174,7 @@ def library_to_view_dto(library: Library, server_id: str) -> dict[str, Any]:
         "CanDownload": False,
         "SortName": library.name.lower(),
         "Type": "CollectionFolder",
+        "MediaType": "Unknown",
         "CollectionType": _LIBRARY_COLLECTION_TYPE.get(library.type, "movies"),
         "IsFolder": True,
         "ImageTags": {},
@@ -243,6 +247,9 @@ def build_media_sources(
             "IsOriginal": False,
             "IsTextSubtitleStream": is_subtitle,
             "SupportsExternalStream": is_subtitle,
+            "AudioSpatialFormat": "None",
+            "VideoRange": "Unknown",
+            "VideoRangeType": "Unknown",
         }
 
     for media_file in files:
@@ -271,6 +278,7 @@ def build_media_sources(
                         "Height": stream.height,
                         "BitRate": stream.bit_rate,
                         "VideoRange": "HDR" if stream.is_hdr else "SDR",
+                        "VideoRangeType": "HDR10" if stream.is_hdr else "SDR",
                         "IsExternal": False,
                     }
                 )
@@ -389,6 +397,7 @@ def build_media_sources(
                 "TranscodingUrl": transcode_url,
                 "TranscodingSubProtocol": "hls",
                 "TranscodingContainer": "mp4" if transcode_url else None,
+                "UseMostCompatibleTranscodingProfile": False,
             }
         )
     return sources
@@ -450,6 +459,7 @@ def media_item_to_dto(
         "DateCreated": format_jf_datetime(item.added_at),
         "SortName": item.sort_title,
         "Type": jf_type,
+        "MediaType": _MEDIA_TYPE_MAP.get(item.type, "Unknown"),
         "IsFolder": is_folder,
         "Overview": item.overview,
         "ProductionYear": item.year,
@@ -465,9 +475,6 @@ def media_item_to_dto(
         "CanDownload": bool(files),
         "LocationType": "FileSystem",
     }
-
-    if item.type in _MEDIA_TYPE_MAP:
-        dto["MediaType"] = _MEDIA_TYPE_MAP[item.type]
 
     if genres is not None:
         dto["Genres"] = genres
@@ -492,7 +499,19 @@ def media_item_to_dto(
 
     elif item.type == "series" and item.series:
         dto["OriginalTitle"] = item.series.original_title or item.title
-        dto["Status"] = item.series.status
+        if item.series.status:
+            status_norm = item.series.status.strip().lower()
+            dto["Status"] = {
+                "continuing": "Continuing",
+                "returning series": "Continuing",
+                "ended": "Ended",
+                "canceled": "Ended",
+                "cancelled": "Ended",
+                "unreleased": "Unreleased",
+                "upcoming": "Unreleased",
+            }.get(status_norm, item.series.status)
+        else:
+            dto["Status"] = None
         if item.series.first_air_date:
             dto["PremiereDate"] = f"{item.series.first_air_date}T00:00:00.0000000Z"
         if item.series.network:

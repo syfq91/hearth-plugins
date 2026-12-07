@@ -223,3 +223,73 @@ def test_media_item_to_dto_movie_and_episode() -> None:
     assert ep_dto["SeriesName"] == "Severance"
     assert ep_dto["ParentIndexNumber"] == 1
     assert ep_dto["IndexNumber"] == 1
+
+
+def test_jellyfin_12_4_non_nullable_dto_fields() -> None:
+    from app.db.models import Library, User
+    from hearth_jellyfin.mapper import library_to_view_dto, user_to_dto
+
+    user = User(
+        id="u-1",
+        username="alice",
+        password_hash="hash",
+        role="user",
+    )
+    user_dto = user_to_dto(user, "srv-1")
+    assert {
+        "EnableCollectionManagement",
+        "EnableLyricManagement",
+        "EnableSubtitleManagement",
+    }.issubset(user_dto["Policy"])
+
+    lib = Library(id="lib-1", name="Movies", type="movie")
+    lib_dto = library_to_view_dto(lib, "srv-1")
+    assert lib_dto["MediaType"] == "Unknown"
+
+    series_item = MediaItem(
+        id="ser-2",
+        library_id="lib-2",
+        type="series",
+        title="Andor",
+        sort_title="andor",
+        added_at=datetime(2026, 1, 1, tzinfo=UTC),
+        series=Series(item_id="ser-2", status="returning series"),
+    )
+    series_dto = media_item_to_dto(series_item, "srv-1")
+    assert series_dto["MediaType"] == "Unknown"
+    assert series_dto["Status"] == "Continuing"
+
+    movie_file = MediaFile(
+        id="file-2",
+        item_id="m-2",
+        path="/media/movies/Test.mkv",
+        size_bytes=100,
+        mtime=1.0,
+        partial_hash="h",
+        container="matroska",
+        streams_json={
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264", "is_hdr": True},
+                {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+            ]
+        },
+    )
+    movie_item = MediaItem(
+        id="m-2",
+        library_id="lib-1",
+        type="movie",
+        title="Test",
+        sort_title="test",
+        added_at=datetime(2026, 1, 1, tzinfo=UTC),
+        files=[movie_file],
+    )
+    movie_dto = media_item_to_dto(movie_item, "srv-1", include_media_sources=True)
+    src = movie_dto["MediaSources"][0]
+    assert src["UseMostCompatibleTranscodingProfile"] is False
+    video_stream, audio_stream = src["MediaStreams"]
+    assert video_stream["VideoRange"] == "HDR"
+    assert video_stream["VideoRangeType"] == "HDR10"
+    assert video_stream["AudioSpatialFormat"] == "None"
+    assert audio_stream["AudioSpatialFormat"] == "None"
+    assert audio_stream["VideoRange"] == "Unknown"
+    assert audio_stream["VideoRangeType"] == "Unknown"
