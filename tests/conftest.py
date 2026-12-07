@@ -21,7 +21,6 @@ PLUGIN_DIRS = (
     REPO_ROOT / "simkl",
     REPO_ROOT / "opds",
     REPO_ROOT / "jellyfin",
-    REPO_ROOT / "opensubsonic",
 )
 HEARTH_ROOT = Path(os.environ.get("HEARTH_PATH", REPO_ROOT.parent / "hearth")).resolve()
 
