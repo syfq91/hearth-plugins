@@ -42,6 +42,7 @@ An administrator can change these values in the Plugins page or through
 | :--- | :--- | :--- |
 | `server_name` | `Hearth` | Name returned by `/System/Info/Public` |
 | `advertised_version` | `12.4.0` | Version string advertised to clients |
+| `advertised_server_url` | (empty) | Public base URL advertised to clients. Set this behind a reverse proxy when the address derived from the request is wrong (for example internal host or plain `http`). Empty uses the request URL. |
 | `token_ttl_days` | `30` | Lifetime of Jellyfin session tokens (1–365 days) |
 | `allow_transcoding` | `true` | Permit HLS transcoded streams |
 | `allow_unauthenticated_images` | `true` | Allow artwork without a token; some clients require this |

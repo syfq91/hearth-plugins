@@ -323,6 +323,59 @@ async def test_jellyfin_plugin_config_reaches_public_info(
 
 
 @pytest.mark.asyncio
+async def test_jellyfin_advertised_server_url_overrides_request_address(
+    api_client: httpx.AsyncClient,
+) -> None:
+    admin = await _setup_admin(api_client)
+
+    default_public = await api_client.get("/System/Info/Public")
+    assert default_public.status_code == 200
+    assert default_public.json()["LocalAddress"] == "http://testserver"
+
+    configured = await api_client.put(
+        "/api/v1/plugins/org.hearth.plugins.jellyfin/config",
+        headers=_bearer(admin),
+        json={"config": {"advertised_server_url": "https://media.example.com/"}},
+    )
+    assert configured.status_code == 200
+
+    public = await api_client.get("/System/Info/Public")
+    assert public.status_code == 200
+    assert public.json()["LocalAddress"] == "https://media.example.com"
+
+    auth_header = {"X-Emby-Authorization": 'MediaBrowser Client="Findroid", Device="Pixel"'}
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        headers=auth_header,
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    info = await api_client.get(
+        "/System/Info", headers={"X-Emby-Token": login.json()["AccessToken"]}
+    )
+    assert info.status_code == 200
+    assert info.json()["LocalAddress"] == "https://media.example.com"
+    assert info.json()["WebSocketPortNumber"] == 443
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_advertised_server_url_rejects_invalid_value(
+    api_client: httpx.AsyncClient,
+) -> None:
+    admin = await _setup_admin(api_client)
+    res = await api_client.put(
+        "/api/v1/plugins/org.hearth.plugins.jellyfin/config",
+        headers=_bearer(admin),
+        json={"config": {"advertised_server_url": "media.example.com"}},
+    )
+    assert res.status_code == 200
+    detail = await api_client.get(
+        "/api/v1/plugins/org.hearth.plugins.jellyfin", headers=_bearer(admin)
+    )
+    assert detail.json()["status"] == "failed"
+
+
+@pytest.mark.asyncio
 async def test_jellyfin_native_client_compat_endpoints(
     api_client: httpx.AsyncClient,
     db_settings: Settings,

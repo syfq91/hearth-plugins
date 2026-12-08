@@ -2,7 +2,20 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, Field, field_validator
+
+
+def normalize_advertised_server_url(value: str) -> str:
+    """Validate an optional absolute http(s) URL and return it without a trailing slash."""
+    value = value.strip()
+    if not value:
+        return ""
+    parsed = urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("must be an absolute http(s) URL, e.g. https://media.example.com")
+    return value.rstrip("/")
 
 
 class JellyfinConfig(BaseModel):
@@ -19,6 +32,14 @@ class JellyfinConfig(BaseModel):
         min_length=1,
         max_length=32,
         description="Jellyfin server version string advertised in /System/Info/Public",
+    )
+    advertised_server_url: str = Field(
+        default="",
+        max_length=255,
+        description=(
+            "Public base URL clients should use. Overrides the address derived from the request, "
+            "which is wrong behind a reverse proxy. Leave empty to use the request URL."
+        ),
     )
     token_ttl_days: int = Field(
         default=30,
@@ -38,3 +59,8 @@ class JellyfinConfig(BaseModel):
         default=False,
         description="List user accounts on /Users/Public",
     )
+
+    @field_validator("advertised_server_url")
+    @classmethod
+    def _validate_advertised_server_url(cls, value: str) -> str:
+        return normalize_advertised_server_url(value)

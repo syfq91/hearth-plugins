@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Body, Query, Request, Response, status
 from fastapi.responses import FileResponse, RedirectResponse
@@ -122,6 +122,23 @@ def _get_config(request: Request) -> JellyfinConfig:
         if plugin is not None and isinstance(plugin.config, JellyfinConfig):
             return plugin.config
     return JellyfinConfig()
+
+
+def _advertised_base_url(request: Request, cfg: JellyfinConfig) -> str:
+    """Return the configured public base URL, or the request's own base URL."""
+    if cfg.advertised_server_url:
+        return cfg.advertised_server_url
+    return str(request.base_url).rstrip("/")
+
+
+def _advertised_port(request: Request, cfg: JellyfinConfig) -> int:
+    """Return the advertised HTTP port, honoring ``advertised_server_url``."""
+    if cfg.advertised_server_url:
+        parsed = urlsplit(cfg.advertised_server_url)
+        if parsed.port is not None:
+            return parsed.port
+        return 443 if parsed.scheme == "https" else 80
+    return request.url.port or (443 if request.url.scheme == "https" else 80)
 
 
 async def _accessible_library_ids(session: AsyncSession, user: User) -> list[str]:
@@ -263,7 +280,7 @@ def create_jellyfin_router() -> APIRouter:
     async def system_info_public(request: Request, keys: KeysDep) -> dict[str, Any]:
         cfg = _get_config(request)
         return {
-            "LocalAddress": str(request.base_url).rstrip("/"),
+            "LocalAddress": _advertised_base_url(request, cfg),
             "ServerName": cfg.server_name,
             "Version": cfg.advertised_version,
             "ProductName": "Jellyfin Server",
@@ -280,7 +297,7 @@ def create_jellyfin_router() -> APIRouter:
     ) -> dict[str, Any]:
         cfg = _get_config(request)
         return {
-            "LocalAddress": str(request.base_url).rstrip("/"),
+            "LocalAddress": _advertised_base_url(request, cfg),
             "ServerName": cfg.server_name,
             "Version": cfg.advertised_version,
             "ProductName": "Jellyfin Server",
@@ -293,8 +310,7 @@ def create_jellyfin_router() -> APIRouter:
             "HasUpdateAvailable": False,
             "HasPendingRestart": False,
             "IsShuttingDown": False,
-            "WebSocketPortNumber": request.url.port
-            or (443 if request.url.scheme == "https" else 80),
+            "WebSocketPortNumber": _advertised_port(request, cfg),
             "HearthVersion": __version__,
         }
 

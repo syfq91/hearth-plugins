@@ -26,6 +26,13 @@
         "default": "12.4.0",
         "description": "Jellyfin server version string advertised in /System/Info/Public"
       },
+      "advertised_server_url": {
+        "title": "Advertised Server URL",
+        "type": "string",
+        "default": "",
+        "maxLength": 255,
+        "description": "Public base URL clients should use, e.g. https://media.example.com. Overrides the address derived from the request, which is wrong behind a reverse proxy. Leave empty to use the request URL."
+      },
       "token_ttl_days": {
         "title": "Session Token Lifetime (Days)",
         "type": "integer",
