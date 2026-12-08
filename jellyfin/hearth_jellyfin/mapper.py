@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -79,12 +79,47 @@ def ticks_to_ms(ticks: int | None) -> int:
     return int(ticks // TICKS_PER_MS)
 
 
+def format_jf_premiere_date(value: str | None) -> str | None:
+    """Normalize a Hearth date string into a Jellyfin ``PremiereDate``.
+
+    Hearth stores release and air dates as ``YYYY``, ``YYYY-MM`` or
+    ``YYYY-MM-DD``. Jellyfin clients parse these as full ISO 8601 timestamps,
+    so a bare year such as ``2022`` must become ``2022-01-01T00:00:00.0000000Z``.
+    """
+    if not value:
+        return None
+    parts = value.strip().split("-")
+    if not 1 <= len(parts) <= 3 or not all(part.isdigit() for part in parts):
+        return None
+    try:
+        parsed = date(
+            int(parts[0]),
+            int(parts[1]) if len(parts) > 1 else 1,
+            int(parts[2]) if len(parts) > 2 else 1,
+        )
+    except ValueError:
+        return None
+    return f"{parsed.isoformat()}T00:00:00.0000000Z"
+
+
 def format_jf_datetime(dt: datetime | None) -> str | None:
     """Format a datetime as ISO-8601 UTC string ending with Z."""
     if dt is None:
         return None
     aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
     return aware.strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
+
+
+def jellyfin_item_id(value: str) -> str:
+    """Return a Jellyfin-style 32-character hex ID when the value is a UUID.
+
+    Jellyfin clients assume item IDs are GUIDs in ``N`` format. Hearth stores
+    UUIDs with hyphens, so strip them for DTOs while leaving non-UUID IDs alone.
+    """
+    compact = value.replace("-", "")
+    if len(compact) == 32 and all(c in "0123456789abcdefABCDEF" for c in compact):
+        return compact.lower()
+    return value
 
 
 def user_to_dto(user: User, server_id: str) -> dict[str, Any]:
@@ -451,10 +486,14 @@ def media_item_to_dto(
     if item.type == "track" and item.track and item.track.duration_seconds:
         runtime_seconds = item.track.duration_seconds
 
+    # Finamp packs queue item IDs as raw 16-byte hex values. Tracks are the
+    # only items it queues, so expose their UUIDs in Jellyfin's dashed-free form.
+    dto_id = jellyfin_item_id(item.id) if item.type == "track" else item.id
+
     dto: dict[str, Any] = {
         "Name": item.title,
         "ServerId": server_id,
-        "Id": item.id,
+        "Id": dto_id,
         "Etag": item.id,
         "DateCreated": format_jf_datetime(item.added_at),
         "SortName": item.sort_title,
@@ -470,7 +509,7 @@ def media_item_to_dto(
         "ImageTags": image_tags,
         "BackdropImageTags": backdrop_tags,
         "ProviderIds": {str(k).title(): str(v) for k, v in (item.provider_ids or {}).items()},
-        "UserData": user_data_dto(item.id, user_state, unplayed_count=unplayed_count),
+        "UserData": user_data_dto(dto_id, user_state, unplayed_count=unplayed_count),
         "CanDelete": False,
         "CanDownload": bool(files),
         "LocationType": "FileSystem",
@@ -495,7 +534,7 @@ def media_item_to_dto(
         if item.movie.tagline:
             dto["Taglines"] = [item.movie.tagline]
         if item.movie.release_date:
-            dto["PremiereDate"] = f"{item.movie.release_date}T00:00:00.0000000Z"
+            dto["PremiereDate"] = format_jf_premiere_date(item.movie.release_date)
 
     elif item.type == "series" and item.series:
         dto["OriginalTitle"] = item.series.original_title or item.title
@@ -513,7 +552,7 @@ def media_item_to_dto(
         else:
             dto["Status"] = None
         if item.series.first_air_date:
-            dto["PremiereDate"] = f"{item.series.first_air_date}T00:00:00.0000000Z"
+            dto["PremiereDate"] = format_jf_premiere_date(item.series.first_air_date)
         if item.series.network:
             dto["Studios"] = [{"Name": item.series.network}]
 
@@ -524,7 +563,7 @@ def media_item_to_dto(
         if item.season.series and item.season.series.item:
             dto["SeriesName"] = item.season.series.item.title
         if item.season.air_date:
-            dto["PremiereDate"] = f"{item.season.air_date}T00:00:00.0000000Z"
+            dto["PremiereDate"] = format_jf_premiere_date(item.season.air_date)
 
     elif item.type == "episode" and item.episode:
         dto["IndexNumber"] = item.episode.episode_number
@@ -537,7 +576,7 @@ def media_item_to_dto(
         if item.episode.season and item.episode.season.item:
             dto["SeasonName"] = item.episode.season.item.title
         if item.episode.air_date:
-            dto["PremiereDate"] = f"{item.episode.air_date}T00:00:00.0000000Z"
+            dto["PremiereDate"] = format_jf_premiere_date(item.episode.air_date)
 
     elif item.type == "album" and item.album:
         dto["ParentId"] = item.album.artist_id or item.library_id
@@ -552,7 +591,7 @@ def media_item_to_dto(
                 {"Name": item.album.artist.item.title, "Id": item.album.artist.item_id}
             ]
         if item.album.release_date:
-            dto["PremiereDate"] = f"{item.album.release_date}T00:00:00.0000000Z"
+            dto["PremiereDate"] = format_jf_premiere_date(item.album.release_date)
 
     elif item.type == "track" and item.track:
         dto["IndexNumber"] = item.track.track_number

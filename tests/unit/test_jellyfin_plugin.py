@@ -21,6 +21,7 @@ from hearth_jellyfin.auth import (
 from hearth_jellyfin.mapper import (
     TICKS_PER_SECOND,
     format_jf_datetime,
+    format_jf_premiere_date,
     media_item_to_dto,
     ms_to_ticks,
     seconds_to_ticks,
@@ -103,6 +104,15 @@ def test_tick_conversions_and_datetime() -> None:
     assert format_jf_datetime(datetime(2026, 5, 1, 12, 30, 0, tzinfo=UTC)) == (
         "2026-05-01T12:30:00.0000000Z"
     )
+
+
+def test_premiere_date_accepts_partial_hearth_dates() -> None:
+    assert format_jf_premiere_date("2022") == "2022-01-01T00:00:00.0000000Z"
+    assert format_jf_premiere_date("2022-07") == "2022-07-01T00:00:00.0000000Z"
+    assert format_jf_premiere_date("2022-07-18") == "2022-07-18T00:00:00.0000000Z"
+    assert format_jf_premiere_date("2022-13-40") is None
+    assert format_jf_premiere_date("not-a-date") is None
+    assert format_jf_premiere_date(None) is None
 
 
 def test_media_item_to_dto_movie_and_episode() -> None:

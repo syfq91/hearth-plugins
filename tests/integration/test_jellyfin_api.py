@@ -759,3 +759,90 @@ async def test_jellyfin_12_4_routes_filters_subtitles_and_browsing(
     pl_res = await api_client.get(f"/Playlists/{playlist_id}/Items", headers=headers)
     assert pl_res.status_code == 200 and pl_res.json()["Items"][0]["Id"] == movie_id
     assert (await api_client.post("/Sessions/Playing/Ping", headers=headers)).status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_genres_use_music_type_for_music_library(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    from app.db.models import Genre, ItemGenre
+
+    await _setup_admin(api_client)
+    music_lib_id, _ = await _create_library(db_settings, db_sessionmaker, "music", "music")
+    movies_lib_id, _ = await _create_library(db_settings, db_sessionmaker, "movies", "movie")
+
+    async with db_sessionmaker() as session:
+        music_genre_id = uuid.uuid4().hex
+        movie_genre_id = uuid.uuid4().hex
+        track_id = str(uuid.uuid4())
+        movie_id = uuid.uuid4().hex
+        session.add(Genre(id=music_genre_id, name="Music Genre"))
+        session.add(Genre(id=movie_genre_id, name="Movie Genre"))
+        session.add(
+            MediaItem(
+                id=track_id,
+                library_id=music_lib_id,
+                type="track",
+                title="Shared Track",
+                sort_title=sort_title("Shared Track"),
+            )
+        )
+        session.add(
+            MediaItem(
+                id=movie_id,
+                library_id=movies_lib_id,
+                type="movie",
+                title="Shared Movie",
+                sort_title=sort_title("Shared Movie"),
+                movie=Movie(item_id=movie_id),
+            )
+        )
+        await session.flush()
+        session.add_all(
+            [
+                ItemGenre(item_id=track_id, genre_id=music_genre_id),
+                ItemGenre(item_id=movie_id, genre_id=movie_genre_id),
+            ]
+        )
+        await session.commit()
+
+    login_res = await api_client.post(
+        "/Users/AuthenticateByName",
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login_res.status_code == 200
+    headers = {"X-Emby-Token": login_res.json()["AccessToken"]}
+
+    tracks_res = await api_client.get(
+        "/Items",
+        headers=headers,
+        params={"ParentId": music_lib_id, "IncludeItemTypes": "Audio"},
+    )
+    assert tracks_res.status_code == 200
+    track = tracks_res.json()["Items"][0]
+    assert "-" not in track["Id"]
+    assert (await api_client.get(f"/Items/{track['Id']}", headers=headers)).status_code == 200
+
+    music_res = await api_client.get(
+        "/Genres", headers=headers, params={"ParentId": music_lib_id}
+    )
+    assert music_res.status_code == 200
+    music_genre = music_res.json()["Items"][0]
+    assert music_genre["Type"] == "MusicGenre"
+
+    music_detail = await api_client.get(f"/Items/{music_genre['Id']}", headers=headers)
+    assert music_detail.status_code == 200
+    assert music_detail.json()["Type"] == "MusicGenre"
+
+    movie_res = await api_client.get(
+        "/Genres", headers=headers, params={"ParentId": movies_lib_id}
+    )
+    assert movie_res.status_code == 200
+    movie_genre = movie_res.json()["Items"][0]
+    assert movie_genre["Type"] == "Genre"
+
+    movie_detail = await api_client.get(f"/Items/{movie_genre['Id']}", headers=headers)
+    assert movie_detail.status_code == 200
+    assert movie_detail.json()["Type"] == "Genre"

@@ -170,13 +170,29 @@ def _item_load_options() -> list[Any]:
     ]
 
 
+def _id_variants(value: str) -> list[str]:
+    """Return possible stored forms of a Jellyfin item ID.
+
+    Jellyfin clients receive 32-character hex IDs, while Hearth stores UUIDs
+    with hyphens (and tests may use either form). Lookups accept all forms.
+    """
+    compact = value.replace("-", "")
+    if len(compact) != 32 or any(c not in "0123456789abcdefABCDEF" for c in compact):
+        return [value]
+    dashed = f"{compact[:8]}-{compact[8:12]}-{compact[12:16]}-{compact[16:20]}-{compact[20:]}"
+    variants = [value, compact, dashed, value.lower(), compact.lower(), dashed.lower()]
+    return list(dict.fromkeys(variants))
+
+
 async def _load_authorized_item(
     session: AsyncSession,
     user: User,
     item_id: str,
 ) -> MediaItem:
     item = await session.scalar(
-        select(MediaItem).options(*_item_load_options()).where(MediaItem.id == item_id)
+        select(MediaItem)
+        .options(*_item_load_options())
+        .where(MediaItem.id.in_(_id_variants(item_id)))
     )
     if item is None or not await user_can_access_library(session, user, item.library_id):
         raise NotFoundError("Item not found", code="item_not_found")
@@ -245,6 +261,38 @@ def _resolve_target_user_id(requested_user_id: str, current_user: User) -> str:
     if requested_user_id == current_user.id or current_user.role == "admin":
         return requested_user_id
     raise NotFoundError("User not found", code="user_not_found")
+
+
+def _genre_item_type(library: Library | None) -> str:
+    """Return the concrete Jellyfin genre type for a library context.
+
+    Jellyfin exposes music genres as ``MusicGenre`` and other genres as
+    ``Genre``. Music clients such as Finamp only accept ``MusicGenre``.
+    """
+    return "MusicGenre" if library is not None and library.type == "music" else "Genre"
+
+
+async def _genre_detail_type(session: AsyncSession, genre_id: str) -> str:
+    """Return ``MusicGenre`` when a genre is used by a music library item."""
+    music_item_id = await session.scalar(
+        select(MediaItem.id)
+        .join(ItemGenre, ItemGenre.item_id == MediaItem.id)
+        .join(Library, Library.id == MediaItem.library_id)
+        .where(ItemGenre.genre_id == genre_id, Library.type == "music")
+        .limit(1)
+    )
+    return "MusicGenre" if music_item_id is not None else "Genre"
+
+
+def _genre_to_dto(genre: Genre, server_id: str, item_type: str) -> dict[str, Any]:
+    return {
+        "Name": genre.name,
+        "Id": genre.id,
+        "ServerId": server_id,
+        "Type": item_type,
+        "MediaType": "Unknown",
+        "IsFolder": True,
+    }
 
 
 def _parse_item_types(raw: str | None) -> list[str]:
@@ -1180,6 +1228,14 @@ def create_jellyfin_router() -> APIRouter:
         if lib is not None and await user_can_access_library(session, user, lib.id):
             return library_to_view_dto(lib, server_id)
 
+        genre = await session.get(Genre, item_id)
+        if genre is not None:
+            return _genre_to_dto(
+                genre,
+                server_id,
+                await _genre_detail_type(session, genre.id),
+            )
+
         item = await _load_authorized_item(session, user, item_id)
         state = await session.get(UserItemState, (user.id, item.id))
         people = await _load_people_dtos(session, item.id)
@@ -1407,10 +1463,13 @@ def create_jellyfin_router() -> APIRouter:
         keys: KeysDep,
         session: SessionDep,
         ParentId: str | None = None,
+        parentId: str | None = None,
     ) -> dict[str, Any]:
         lib_ids = await _accessible_library_ids(session, user)
-        if ParentId:
-            lib_ids = [lid for lid in lib_ids if lid == ParentId]
+        parent = ParentId or parentId
+        parent_library = await session.get(Library, parent) if parent else None
+        if parent:
+            lib_ids = [lid for lid in lib_ids if lid == parent]
         if not lib_ids:
             return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
         rows = list(
@@ -1424,17 +1483,8 @@ def create_jellyfin_router() -> APIRouter:
             )
         )
         server_id = server_id_for_keys(keys)
-        items = [
-            {
-                "Name": g.name,
-                "Id": g.id,
-                "ServerId": server_id,
-                "Type": "Genre",
-                "MediaType": "Unknown",
-                "IsFolder": True,
-            }
-            for g in rows
-        ]
+        item_type = _genre_item_type(parent_library)
+        items = [_genre_to_dto(g, server_id, item_type) for g in rows]
         return {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
 
     @router.get("/Search/Hints")
@@ -1525,7 +1575,9 @@ def create_jellyfin_router() -> APIRouter:
         if user is None and not cfg.allow_unauthenticated_images:
             raise UnauthorizedError("Authentication required", code="unauthorized")
 
-        item = await session.get(MediaItem, item_id)
+        item = await session.scalar(
+            select(MediaItem).where(MediaItem.id.in_(_id_variants(item_id)))
+        )
         if item is None:
             raise NotFoundError("Image not found", code="image_not_found")
         if user is not None:
@@ -2407,14 +2459,11 @@ def create_jellyfin_router() -> APIRouter:
         )
         if genre is None:
             raise NotFoundError("Genre not found", code="genre_not_found")
-        return {
-            "Name": genre.name,
-            "Id": genre.id,
-            "ServerId": server_id_for_keys(keys),
-            "Type": "Genre",
-            "MediaType": "Unknown",
-            "IsFolder": True,
-        }
+        return _genre_to_dto(
+            genre,
+            server_id_for_keys(keys),
+            await _genre_detail_type(session, genre.id),
+        )
 
     @router.get("/Years")
     async def list_years(
