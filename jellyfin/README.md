@@ -23,7 +23,10 @@ token version invalidates them.
 This plugin exposes the Jellyfin API only. It does not serve the Jellyfin web
 client (`jellyfin-web`). Clients that render their own login UI and call the API
 directly can sign in to Hearth. Findroid (`dev.jdtech.jellyfin`) is one verified
-example.
+example. Jellyfin Android TV (`org.jellyfin.androidtv`) is a native client and
+works through the same API, including direct playback: its player sends no
+credentials on direct-stream requests (matching a real Jellyfin server), which
+the `allow_unauthenticated_streams` setting accommodates.
 
 The official Jellyfin Android app (`org.jellyfin.mobile`, 2.x) is a WebView
 wrapper around the server's web client. It loads the server root, then expects
@@ -46,6 +49,7 @@ An administrator can change these values in the Plugins page or through
 | `token_ttl_days` | `30` | Lifetime of Jellyfin session tokens (1–365 days) |
 | `allow_transcoding` | `true` | Permit HLS transcoded streams |
 | `allow_unauthenticated_images` | `true` | Allow artwork without a token; some clients require this |
+| `allow_unauthenticated_streams` | `true` | Allow direct-play streams without a token, as a real Jellyfin server does; Jellyfin Android TV depends on this. Set `false` to require a token on every stream |
 | `expose_public_users` | `false` | List accounts on `/Users/Public` |
 
 Configuration is read on every request through the plugin manager, so changes

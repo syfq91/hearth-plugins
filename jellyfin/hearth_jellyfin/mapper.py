@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -197,12 +198,32 @@ def user_to_dto(user: User, server_id: str) -> dict[str, Any]:
     }
 
 
+def _container_name(media_file: MediaFile) -> str:
+    """Return the Jellyfin container name for a file.
+
+    Hearth stores ffprobe's ``format_name`` (for example ``matroska,webm``);
+    Jellyfin clients expect the plain extension (``mkv``).
+    """
+    suffix = Path(media_file.path).suffix.lstrip(".").lower()
+    if suffix:
+        return suffix
+    return (media_file.container or "mp4").split(",")[0].strip().lower() or "mp4"
+
+
+def studio_id(network: str) -> str:
+    """Return a stable UUID for a studio/network name (NameGuidPair requires one)."""
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"hearth:studio:{network}"))
+
+
 def library_to_view_dto(library: Library, server_id: str) -> dict[str, Any]:
     """Convert a Hearth Library into a Jellyfin CollectionFolder view DTO."""
     return {
         "Name": library.name,
         "ServerId": server_id,
         "Id": library.id,
+        # Android TV crashes with "Required value was null" when a user view
+        # has no DisplayPreferencesId; real Jellyfin sends the compact ID.
+        "DisplayPreferencesId": jellyfin_item_id(library.id),
         "Etag": library.id,
         "DateCreated": format_jf_datetime(library.created_at),
         "CanDelete": False,
@@ -289,9 +310,7 @@ def build_media_sources(
 
     for media_file in files:
         probe = _probe_from_file(media_file)
-        container = (
-            media_file.container or Path(media_file.path).suffix.lstrip(".") or "mp4"
-        ).lower()
+        container = _container_name(media_file)
         duration_s = media_file.duration_seconds or item.runtime_seconds
         run_time_ticks = seconds_to_ticks(duration_s)
 
@@ -383,6 +402,41 @@ def build_media_sources(
                 )
                 next_idx += 1
 
+        # Music files are scanned with mutagen and carry no ffprobe stream
+        # list, so synthesize the single audio stream a Jellyfin server
+        # would report. Several clients assume at least one audio track.
+        if is_audio and not any(s["Type"] == "Audio" for s in streams):
+            raw_codec = str((media_file.streams_json or {}).get("codec_name") or "").lower()
+            codec_by_container = {
+                "flac": "flac",
+                "m4a": "aac",
+                "mp4": "aac",
+                "aac": "aac",
+                "mp3": "mp3",
+                "ogg": "vorbis",
+                "opus": "opus",
+                "wav": "pcm_s16le",
+            }
+            streams.append(
+                {
+                    **stream_defaults(),
+                    "Codec": codec_by_container.get(raw_codec)
+                    or codec_by_container.get(container)
+                    or raw_codec
+                    or "aac",
+                    "Language": None,
+                    "Title": None,
+                    "Index": 0,
+                    "IsDefault": True,
+                    "IsForced": False,
+                    "Type": "Audio",
+                    "Channels": (media_file.streams_json or {}).get("channels") or 2,
+                    "SampleRate": (media_file.streams_json or {}).get("sample_rate"),
+                    "BitRate": media_file.bit_rate,
+                    "IsExternal": False,
+                }
+            )
+
         if is_audio:
             direct_url = (
                 f"/Audio/{item.id}/stream?Static=true&MediaSourceId={media_file.id}{token_qs}"
@@ -430,6 +484,8 @@ def build_media_sources(
                 ),
                 "DirectStreamUrl": direct_url,
                 "TranscodingUrl": transcode_url,
+                # Required (non-null) by the Kotlin SDK model even when the
+                # source cannot transcode; null fails deserialization.
                 "TranscodingSubProtocol": "hls",
                 "TranscodingContainer": "mp4" if transcode_url else None,
                 "UseMostCompatibleTranscodingProfile": False,
@@ -512,7 +568,13 @@ def media_item_to_dto(
         "UserData": user_data_dto(dto_id, user_state, unplayed_count=unplayed_count),
         "CanDelete": False,
         "CanDownload": bool(files),
-        "LocationType": "FileSystem",
+        # Jellyfin marks playable items without a file as Virtual so clients
+        # show a "missing" prompt instead of crashing in the player.
+        "LocationType": (
+            "Virtual"
+            if item.type in {"movie", "episode", "track", "book"} and not files
+            else "FileSystem"
+        ),
     }
 
     if genres is not None:
@@ -554,7 +616,9 @@ def media_item_to_dto(
         if item.series.first_air_date:
             dto["PremiereDate"] = format_jf_premiere_date(item.series.first_air_date)
         if item.series.network:
-            dto["Studios"] = [{"Name": item.series.network}]
+            # NameGuidPair.Id is a required UUID in the Kotlin SDK; omitting
+            # it makes the whole item query fail to deserialize.
+            dto["Studios"] = [{"Name": item.series.network, "Id": studio_id(item.series.network)}]
 
     elif item.type == "season" and item.season:
         dto["IndexNumber"] = item.season.season_number
@@ -608,7 +672,7 @@ def media_item_to_dto(
             dto["AlbumArtist"] = item.track.artist.item.title
 
     if primary_file is not None:
-        dto["Container"] = primary_file.container or Path(primary_file.path).suffix.lstrip(".")
+        dto["Container"] = _container_name(primary_file)
         dto["Path"] = primary_file.path
         chapters = chapters_from_streams(primary_file.streams_json)
         if chapters:

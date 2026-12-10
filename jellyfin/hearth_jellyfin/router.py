@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import uuid
+from email.utils import formatdate
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Body, Query, Request, Response, status
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -60,6 +63,13 @@ from app.services.libraries import path_is_within_roots
 from app.services.media.probe import ProbeResult
 from app.services.playback_state import chapters_from_streams, resolve_watch_state
 from app.services.ratings import is_rating_permitted
+from app.services.streaming import (
+    ByteRange,
+    RangeNotSatisfiable,
+    content_type_for,
+    iter_file_chunks,
+    parse_range_header,
+)
 from app.services.subtitles import (
     convert_to_webvtt,
     decode_subtitle_bytes,
@@ -314,6 +324,81 @@ def _item_files_for_playback(item: MediaItem) -> list[MediaFile]:
     else:
         files = list(item.files)
     return [f for f in files if f.missing_since is None]
+
+
+async def _serve_media_file(
+    request: Request,
+    session: AsyncSession,
+    item: MediaItem,
+    media_file: MediaFile,
+    chunk_size: int,
+) -> Response:
+    """Serve a media file with range support after path-safety checks.
+
+    Mirrors the checks in Hearth's own stream endpoint (library roots, file
+    exists) for the unauthenticated direct-play path: Jellyfin Android TV's
+    player sends no credentials, and a real Jellyfin server answers direct
+    stream requests without a token.
+    """
+    roots = list(
+        await session.scalars(
+            select(LibraryPath.path).where(LibraryPath.library_id == item.library_id)
+        )
+    )
+    path = Path(media_file.path)
+    if not path_is_within_roots(path, roots):
+        raise NotFoundError("Media file not found", code="file_not_found")
+    try:
+        stat = await asyncio.to_thread(path.stat)
+    except OSError:
+        raise NotFoundError("Media file not found", code="file_not_found") from None
+    if not await asyncio.to_thread(path.is_file):
+        raise NotFoundError("Media file not found", code="file_not_found")
+
+    size = stat.st_size
+    etag = f'"{media_file.partial_hash or media_file.id}"'
+    last_modified = formatdate(stat.st_mtime, usegmt=True)
+    headers = {
+        "Accept-Ranges": "bytes",
+        "ETag": etag,
+        "Last-Modified": last_modified,
+        "Cache-Control": "private, max-age=0, must-revalidate",
+        "X-Content-Type-Options": "nosniff",
+    }
+    media_type = content_type_for(path)
+    if_none_match = request.headers.get("if-none-match")
+    if if_none_match is not None and if_none_match.strip() in {etag, last_modified}:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+
+    if request.method == "HEAD":
+        headers["Content-Length"] = str(size)
+        return Response(status_code=status.HTTP_200_OK, headers=headers, media_type=media_type)
+
+    range_header = request.headers.get("range")
+    if_range = request.headers.get("if-range")
+    if if_range is not None and if_range.strip() not in {etag, last_modified}:
+        range_header = None
+    try:
+        byte_range = parse_range_header(range_header, size)
+    except RangeNotSatisfiable:
+        headers["Content-Range"] = f"bytes */{size}"
+        return Response(
+            status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE, headers=headers
+        )
+
+    status_code = status.HTTP_200_OK
+    if byte_range is None:
+        byte_range = ByteRange(0, max(-1, size - 1))
+    else:
+        status_code = status.HTTP_206_PARTIAL_CONTENT
+        headers["Content-Range"] = byte_range.content_range(size)
+    headers["Content-Length"] = str(byte_range.length)
+    return StreamingResponse(
+        iter_file_chunks(path, byte_range, chunk_size=chunk_size),
+        status_code=status_code,
+        media_type=media_type,
+        headers=headers,
+    )
 
 
 def create_jellyfin_router() -> APIRouter:
@@ -1105,7 +1190,8 @@ def create_jellyfin_router() -> APIRouter:
         return {
             "Name": "Media",
             "ServerId": server_id,
-            "Id": f"root-{user.id}",
+            # BaseItemDto.Id must parse as a UUID in the Kotlin SDK.
+            "Id": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"hearth:root:{user.id}")),
             "Type": "UserRootFolder",
             "MediaType": "Unknown",
             "IsFolder": True,
@@ -1702,10 +1788,29 @@ def create_jellyfin_router() -> APIRouter:
             if req_sub_idx is not None:
                 src["DefaultSubtitleStreamIndex"] = int(req_sub_idx)
 
-        return {
+        response: dict[str, Any] = {
             "MediaSources": sources,
             "PlaySessionId": f"jf-{item.id}",
         }
+        if not sources:
+            # Android TV dereferences the first media source without a
+            # null check and crashes; an error code makes it show a
+            # "cannot play" message instead.
+            response["ErrorCode"] = "NoCompatibleStream"
+        return response
+
+    @router.get("/MediaSegments/{item_id}")
+    async def get_media_segments(
+        item_id: str,
+        user: JellyfinUser,
+        session: SessionDep,
+    ) -> dict[str, Any]:
+        # Hearth has no media-segment (intro/outro) data. Returning an empty
+        # result matters: without this route the request falls through to
+        # the dashboard HTML, the SDK fails to deserialize it, and the
+        # Android TV audio player crashes on the uncaught exception.
+        await _load_authorized_item(session, user, item_id)
+        return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
 
     @router.get("/Videos/{item_id}/stream")
     @router.get("/Videos/{item_id}/stream.{container}")
@@ -1720,12 +1825,31 @@ def create_jellyfin_router() -> APIRouter:
     async def stream_jellyfin_media(
         item_id: str,
         request: Request,
-        user: JellyfinUser,
+        user: OptionalJellyfinUser,
         settings: SettingsDep,
         session: SessionDep,
         MediaSourceId: str | None = None,
         container: str | None = None,
     ) -> Response:
+        cfg = _get_config(request)
+        if user is None:
+            if not cfg.allow_unauthenticated_streams:
+                raise UnauthorizedError("Authentication required", code="unauthorized")
+            item = await session.scalar(
+                select(MediaItem)
+                .options(*_item_load_options())
+                .where(MediaItem.id.in_(_id_variants(item_id)))
+            )
+            if item is None:
+                raise NotFoundError("Media file not found", code="file_not_found")
+            files = _item_files_for_playback(item)
+            if not files:
+                raise NotFoundError("Media file not found", code="file_not_found")
+            selected = next((f for f in files if f.id == MediaSourceId), files[0])
+            return await _serve_media_file(
+                request, session, item, selected, settings.stream_chunk_bytes
+            )
+
         item = await _load_authorized_item(session, user, item_id)
         files = _item_files_for_playback(item)
         if not files:
@@ -2493,7 +2617,8 @@ def create_jellyfin_router() -> APIRouter:
         items = [
             {
                 "Name": str(y),
-                "Id": f"year-{y}",
+                # BaseItemDto.Id must parse as a UUID in the Kotlin SDK.
+                "Id": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"hearth:year:{y}")),
                 "ServerId": server_id,
                 "Type": "Year",
                 "MediaType": "Unknown",
@@ -2512,7 +2637,7 @@ def create_jellyfin_router() -> APIRouter:
     ) -> dict[str, Any]:
         return {
             "Name": str(year),
-            "Id": f"year-{year}",
+            "Id": str(uuid.uuid5(uuid.NAMESPACE_DNS, f"hearth:year:{year}")),
             "ServerId": server_id_for_keys(keys),
             "Type": "Year",
             "MediaType": "Unknown",

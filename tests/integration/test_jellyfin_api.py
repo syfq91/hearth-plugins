@@ -825,9 +825,7 @@ async def test_jellyfin_genres_use_music_type_for_music_library(
     assert "-" not in track["Id"]
     assert (await api_client.get(f"/Items/{track['Id']}", headers=headers)).status_code == 200
 
-    music_res = await api_client.get(
-        "/Genres", headers=headers, params={"ParentId": music_lib_id}
-    )
+    music_res = await api_client.get("/Genres", headers=headers, params={"ParentId": music_lib_id})
     assert music_res.status_code == 200
     music_genre = music_res.json()["Items"][0]
     assert music_genre["Type"] == "MusicGenre"
@@ -836,9 +834,7 @@ async def test_jellyfin_genres_use_music_type_for_music_library(
     assert music_detail.status_code == 200
     assert music_detail.json()["Type"] == "MusicGenre"
 
-    movie_res = await api_client.get(
-        "/Genres", headers=headers, params={"ParentId": movies_lib_id}
-    )
+    movie_res = await api_client.get("/Genres", headers=headers, params={"ParentId": movies_lib_id})
     assert movie_res.status_code == 200
     movie_genre = movie_res.json()["Items"][0]
     assert movie_genre["Type"] == "Genre"
@@ -846,3 +842,274 @@ async def test_jellyfin_genres_use_music_type_for_music_library(
     movie_detail = await api_client.get(f"/Items/{movie_genre['Id']}", headers=headers)
     assert movie_detail.status_code == 200
     assert movie_detail.json()["Type"] == "Genre"
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_androidtv_compat_regressions(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Regression tests for crashes seen in Jellyfin Android TV 0.20.1.
+
+    - CollectionFolder without DisplayPreferencesId crashed library clicks.
+    - Series Studios without a NameGuidPair Id failed DTO deserialization.
+    - PlaybackInfo with no media sources crashed the player (null source).
+    - Missing /MediaSegments route returned dashboard HTML and crashed audio.
+    - The TV player sends no credentials on direct-stream requests (401).
+    """
+    from app.db.models import Album, Artist, Track
+
+    admin = await _setup_admin(api_client)
+    tv_lib_id, tv_root = await _create_library(db_settings, db_sessionmaker, "tvcompat", "tv")
+    movies_lib_id, movies_root = await _create_library(
+        db_settings, db_sessionmaker, "moviecompat", "movie"
+    )
+    music_lib_id, music_root = await _create_library(
+        db_settings, db_sessionmaker, "musiccompat", "music"
+    )
+
+    def nid() -> str:
+        return str(uuid.uuid4())
+
+    ep_path = tv_root / "Show S01E10.mkv"
+    ep_path.write_bytes(b"e" * 2048)
+    movie_path = movies_root / "Film.mkv"
+    movie_path.write_bytes(b"m" * 2048)
+    track_path = music_root / "song.m4a"
+    track_path.write_bytes(b"t" * 2048)
+
+    probe_streams = {
+        "streams": [
+            {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "hevc",
+                "width": 1920,
+                "height": 1080,
+            },
+            {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2},
+        ]
+    }
+    series_id, season_id, ep_id, ep_file_id = nid(), nid(), nid(), nid()
+    missing_ep_id = nid()
+    movie_id, movie_file_id = nid(), nid()
+    artist_id, album_id, track_id, track_file_id = nid(), nid(), nid(), nid()
+
+    async with db_sessionmaker() as session:
+        session.add_all(
+            [
+                MediaItem(
+                    id=series_id,
+                    library_id=tv_lib_id,
+                    type="series",
+                    title="Compat Show",
+                    sort_title="Compat Show",
+                    series=Series(item_id=series_id, network="Compat Network"),
+                ),
+                MediaItem(
+                    id=season_id,
+                    library_id=tv_lib_id,
+                    type="season",
+                    title="Season 1",
+                    sort_title="Season 1",
+                    season=Season(item_id=season_id, series_id=series_id, season_number=1),
+                ),
+                MediaItem(
+                    id=ep_id,
+                    library_id=tv_lib_id,
+                    type="episode",
+                    title="Ep10",
+                    sort_title="Ep10",
+                    episode=Episode(
+                        item_id=ep_id,
+                        series_id=series_id,
+                        season_id=season_id,
+                        season_number=1,
+                        episode_number=10,
+                        file_id=ep_file_id,
+                    ),
+                ),
+                MediaItem(
+                    id=missing_ep_id,
+                    library_id=tv_lib_id,
+                    type="episode",
+                    title="Ep11",
+                    sort_title="Ep11",
+                    episode=Episode(
+                        item_id=missing_ep_id,
+                        series_id=series_id,
+                        season_id=season_id,
+                        season_number=1,
+                        episode_number=11,
+                    ),
+                ),
+                MediaFile(
+                    id=ep_file_id,
+                    item_id=ep_id,
+                    path=str(ep_path),
+                    size_bytes=2048,
+                    mtime=1.0,
+                    partial_hash="ep-compat",
+                    container="matroska,webm",
+                    duration_seconds=1400.0,
+                    streams_json=probe_streams,
+                ),
+                MediaItem(
+                    id=movie_id,
+                    library_id=movies_lib_id,
+                    type="movie",
+                    title="Compat Film",
+                    sort_title="Compat Film",
+                    movie=Movie(item_id=movie_id),
+                    files=[
+                        MediaFile(
+                            id=movie_file_id,
+                            item_id=movie_id,
+                            path=str(movie_path),
+                            size_bytes=2048,
+                            mtime=1.0,
+                            partial_hash="mov-compat",
+                            container="matroska,webm",
+                            duration_seconds=5400.0,
+                            streams_json=probe_streams,
+                        )
+                    ],
+                ),
+                MediaItem(
+                    id=artist_id,
+                    library_id=music_lib_id,
+                    type="artist",
+                    title="Compat Artist",
+                    sort_title="Compat Artist",
+                    artist=Artist(item_id=artist_id),
+                ),
+                MediaItem(
+                    id=album_id,
+                    library_id=music_lib_id,
+                    type="album",
+                    title="Compat Album",
+                    sort_title="Compat Album",
+                    album=Album(item_id=album_id, artist_id=artist_id),
+                ),
+                MediaItem(
+                    id=track_id,
+                    library_id=music_lib_id,
+                    type="track",
+                    title="Compat Song",
+                    sort_title="Compat Song",
+                    track=Track(
+                        item_id=track_id,
+                        album_id=album_id,
+                        artist_id=artist_id,
+                        file_id=track_file_id,
+                        duration_seconds=200.0,
+                    ),
+                ),
+                # Scanner music rows store codec info at the top level, with
+                # no ffprobe "streams" list.
+                MediaFile(
+                    id=track_file_id,
+                    item_id=track_id,
+                    path=str(track_path),
+                    size_bytes=2048,
+                    mtime=1.0,
+                    partial_hash="trk-compat",
+                    container="m4a",
+                    duration_seconds=200.0,
+                    streams_json={"sample_rate": 44100, "channels": 2, "codec_name": "m4a"},
+                ),
+            ]
+        )
+        await session.commit()
+
+    login_res = await api_client.post(
+        "/Users/AuthenticateByName",
+        headers={
+            "X-Emby-Authorization": (
+                'MediaBrowser Client="Jellyfin AndroidTV", Device="SM-X115", '
+                'DeviceId="tv-compat", Version="0.20.1"'
+            )
+        },
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login_res.status_code == 200, login_res.text
+    headers = {"X-Emby-Token": login_res.json()["AccessToken"]}
+
+    # Library views carry DisplayPreferencesId (compact library ID).
+    views_res = await api_client.get("/UserViews", headers=headers)
+    assert views_res.status_code == 200
+    for view in views_res.json()["Items"]:
+        assert view["DisplayPreferencesId"] == view["Id"].replace("-", "")
+
+    # Series studios carry the SDK-required NameGuidPair Id.
+    series_detail = await api_client.get(f"/Items/{series_id}", headers=headers)
+    assert series_detail.status_code == 200
+    studios = series_detail.json()["Studios"]
+    assert studios == [{"Name": "Compat Network", "Id": studios[0]["Id"]}]
+    uuid.UUID(studios[0]["Id"])  # parses as a UUID
+
+    # File-less playable items are Virtual so clients prompt instead of playing.
+    missing_detail = await api_client.get(f"/Items/{missing_ep_id}", headers=headers)
+    assert missing_detail.status_code == 200
+    assert missing_detail.json()["LocationType"] == "Virtual"
+
+    # PlaybackInfo for a file-less item reports NoCompatibleStream.
+    pb_missing = await api_client.post(f"/Items/{missing_ep_id}/PlaybackInfo", headers=headers)
+    assert pb_missing.status_code == 200
+    assert pb_missing.json()["MediaSources"] == []
+    assert pb_missing.json()["ErrorCode"] == "NoCompatibleStream"
+
+    # Container names are normalized to the file extension.
+    pb_ep = await api_client.post(f"/Items/{ep_id}/PlaybackInfo", headers=headers, json={})
+    assert pb_ep.status_code == 200, pb_ep.text
+    ep_source = pb_ep.json()["MediaSources"][0]
+    assert ep_source["Container"] == "mkv"
+
+    # Scanner-shaped music rows still expose one audio stream.
+    pb_track = await api_client.post(f"/Items/{track_id}/PlaybackInfo", headers=headers, json={})
+    assert pb_track.status_code == 200, pb_track.text
+    track_source = pb_track.json()["MediaSources"][0]
+    audio_streams = [s for s in track_source["MediaStreams"] if s["Type"] == "Audio"]
+    assert len(audio_streams) == 1
+    assert track_source["DefaultAudioStreamIndex"] == audio_streams[0]["Index"]
+
+    # MediaSegments returns an empty JSON result, never dashboard HTML.
+    seg_res = await api_client.get(f"/MediaSegments/{ep_id}", headers=headers)
+    assert seg_res.status_code == 200
+    assert seg_res.headers["content-type"].startswith("application/json")
+    assert seg_res.json() == {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
+
+    # Direct streams work without credentials (TV player parity), with ranges.
+    stream_res = await api_client.get(
+        f"/Videos/{movie_id}/stream",
+        headers={"Range": "bytes=0-15"},
+        params={"container": "matroska,webm", "static": "true", "mediaSourceId": movie_file_id},
+    )
+    assert stream_res.status_code == 206
+    assert stream_res.content == b"m" * 16
+
+    head_res = await api_client.head(f"/Videos/{movie_id}/stream", params={"static": "true"})
+    assert head_res.status_code == 200
+    assert head_res.headers["content-length"] == "2048"
+
+    # An invalid token is still rejected rather than downgraded to anonymous.
+    bad_res = await api_client.get(
+        f"/Videos/{movie_id}/stream", headers={"X-Emby-Token": "not-a-token"}
+    )
+    assert bad_res.status_code == 401
+
+    # Disabling the option restores authenticated-only streams.
+    configured = await api_client.put(
+        "/api/v1/plugins/org.hearth.plugins.jellyfin/config",
+        headers=_bearer(admin),
+        json={"config": {"allow_unauthenticated_streams": False}},
+    )
+    assert configured.status_code == 200, configured.text
+    denied_res = await api_client.get(f"/Videos/{movie_id}/stream")
+    assert denied_res.status_code == 401
+    allowed_res = await api_client.get(
+        f"/Videos/{movie_id}/stream",
+        headers={**headers, "Range": "bytes=0-15"},
+    )
+    assert allowed_res.status_code == 206

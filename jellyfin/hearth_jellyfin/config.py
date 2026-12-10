@@ -55,6 +55,14 @@ class JellyfinConfig(BaseModel):
         default=True,
         description="Allow artwork requests without an auth token",
     )
+    allow_unauthenticated_streams: bool = Field(
+        default=True,
+        description=(
+            "Allow direct-play stream requests without an auth token. Jellyfin Android TV "
+            "sends no credentials on player requests, and a real Jellyfin server accepts "
+            "direct streams without a token; disable to require a token on every stream"
+        ),
+    )
     expose_public_users: bool = Field(
         default=False,
         description="List user accounts on /Users/Public",
