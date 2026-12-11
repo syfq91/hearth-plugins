@@ -12,7 +12,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.api.v1.books import _primary_image_id, _restrict_to_accessible_libraries
+from app.api.v1.books import _primary_image_id
+from app.core.deps import (
+    restrict_to_accessible_libraries as _restrict_to_accessible_libraries,
+)
 from app.core.deps import user_can_access_library
 from app.db.models import (
     Author,
