@@ -333,7 +333,9 @@ def test_audio_codec_name_detects_alac_m4a() -> None:
     mp3 = _music_file("/media/music/unique-mp3/track.mp3", bit_rate=320_000, codec_name="mp3")
     assert audio_codec_name(mp3) == "mp3"
 
-    explicit = _music_file("/media/music/unique-tagged/track.m4a", bit_rate=1_000_000, codec_name="alac")
+    explicit = _music_file(
+        "/media/music/unique-tagged/track.m4a", bit_rate=1_000_000, codec_name="alac"
+    )
     assert audio_codec_name(explicit) == "alac"
 
 
@@ -411,7 +413,9 @@ def test_track_dto_exposes_album_primary_image_tag() -> None:
         title="PTT (Paint The Town)",
         sort_title="ptt",
         added_at=datetime(2026, 1, 1, tzinfo=UTC),
-        track=Track(item_id="99999999-8888-7777-6666-555555555555", album_id=album_id, album=album_row),
+        track=Track(
+            item_id="99999999-8888-7777-6666-555555555555", album_id=album_id, album=album_row
+        ),
     )
     dto = media_item_to_dto(track_item, "srv-1")
     assert dto["AlbumId"] == album_id
