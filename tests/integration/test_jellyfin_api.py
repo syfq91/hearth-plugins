@@ -20,6 +20,7 @@ from app.db.models import (
     Movie,
     Season,
     Series,
+    Track,
 )
 from app.db.models import (
     Image as ImageModel,
@@ -1113,3 +1114,134 @@ async def test_jellyfin_androidtv_compat_regressions(
         headers={**headers, "Range": "bytes=0-15"},
     )
     assert allowed_res.status_code == 206
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_universal_transcodes_alac_for_hls_clients(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    import hearth_jellyfin.router as jellyfin_router
+
+    await _setup_admin(api_client)
+    music_lib_id, music_root = await _create_library(db_settings, db_sessionmaker, "music", "music")
+    audio_path = music_root / "track.m4a"
+    audio_bytes = b"fake-m4a-bytes" * 32
+    audio_path.write_bytes(audio_bytes)
+
+    track_id = str(uuid.uuid4())
+    file_id = str(uuid.uuid4())
+    async with db_sessionmaker() as session:
+        session.add(
+            MediaItem(
+                id=track_id,
+                library_id=music_lib_id,
+                type="track",
+                title="Lossless Song",
+                sort_title=sort_title("Lossless Song"),
+                runtime_seconds=254,
+                track=Track(item_id=track_id, file_id=file_id, duration_seconds=254.0),
+                files=[
+                    MediaFile(
+                        id=file_id,
+                        item_id=track_id,
+                        path=str(audio_path),
+                        size_bytes=len(audio_bytes),
+                        mtime=1.0,
+                        partial_hash="hash-alac",
+                        container="m4a",
+                        duration_seconds=254.0,
+                        bit_rate=4_608_000,
+                        streams_json={
+                            "codec_name": "m4a",
+                            "sample_rate": 96000,
+                            "channels": 2,
+                        },
+                    )
+                ],
+            )
+        )
+        await session.commit()
+
+    auth_header = {"X-Emby-Authorization": 'MediaBrowser Client="Jamfish", Device="Pixel"'}
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        headers=auth_header,
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    token = login.json()["AccessToken"]
+    headers = {"X-Emby-Token": token}
+
+    # DTO must report the real codec, not the scanner's container label.
+    detail = await api_client.get(
+        f"/Items/{track_id}", headers=headers, params={"Fields": "MediaSources"}
+    )
+    assert detail.status_code == 200
+    source = detail.json()["MediaSources"][0]
+    assert source["SupportsTranscoding"] is True
+    audio_streams = [s for s in source["MediaStreams"] if s["Type"] == "Audio"]
+    assert audio_streams and audio_streams[0]["Codec"] == "alac"
+
+    hls_dir = tmp_path / "jf-audio-fake"
+    hls_dir.mkdir()
+    (hls_dir / "stream.m3u8").write_text(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg_000.ts\n#EXT-X-ENDLIST\n"
+    )
+    (hls_dir / "seg_000.ts").write_bytes(b"segment-bytes")
+
+    async def _fake_start(settings, item, media_file, *, start_ticks=0):  # noqa: ANN001, ANN202
+        jellyfin_router._AUDIO_HLS_SESSIONS["fakesession"] = {
+            "proc": None,
+            "dir": hls_dir,
+            "item_id": item.id,
+            "last_seen": time.monotonic(),
+        }
+        return "fakesession"
+
+    monkeypatch.setattr(jellyfin_router, "_start_audio_hls_session", _fake_start)
+
+    jamfish_params = {
+        "UserId": login.json()["User"]["Id"],
+        "Container": "flac|flac,mp3|mp3,opus|opus,m4a|aac,ogg|vorbis,ogg|opus,mka|opus",
+        "TranscodingContainer": "ts",
+        "TranscodingProtocol": "hls",
+        "AudioCodec": "aac",
+        "MaxStreamingBitrate": "10000000",
+        "api_key": token,
+    }
+    universal = await api_client.get(
+        f"/Audio/{track_id}/universal",
+        headers=headers,
+        params=jamfish_params,
+        follow_redirects=False,
+    )
+    assert universal.status_code == 302, universal.text
+    assert f"/Audio/{track_id}/hls/fakesession/stream.m3u8" in universal.headers["location"]
+
+    playlist = await api_client.get(
+        f"/Audio/{track_id}/hls/fakesession/stream.m3u8", headers=headers
+    )
+    assert playlist.status_code == 200
+    assert "#EXTM3U" in playlist.text
+
+    segment = await api_client.get(f"/Audio/{track_id}/hls/fakesession/seg_000.ts", headers=headers)
+    assert segment.status_code == 200
+    assert segment.content == b"segment-bytes"
+
+    bad = await api_client.get(f"/Audio/{track_id}/hls/fakesession/evil.txt", headers=headers)
+    assert bad.status_code == 404
+
+    # A client that declares ALAC direct-playable gets the raw file.
+    direct = await api_client.get(
+        f"/Audio/{track_id}/universal",
+        headers={**headers, "Range": "bytes=0-3"},
+        params={"Container": "m4a|alac", "api_key": token},
+    )
+    assert direct.status_code == 206
+    assert direct.content == audio_bytes[:4]

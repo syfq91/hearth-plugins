@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import shutil
+import time
 import uuid
 from email.utils import formatdate
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote, urlsplit
 
-from fastapi import APIRouter, Body, Query, Request, Response, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +37,7 @@ from app.core.deps import (
     SettingsDep,
     Viewer,
     client_ip,
+    get_keys,
     user_can_access_library,
 )
 from app.core.errors import NotFoundError, RateLimitError, UnauthorizedError
@@ -88,11 +101,14 @@ from hearth_jellyfin.auth import (
     JellyfinUser,
     OptionalJellyfinUser,
     create_jellyfin_token,
+    decode_jellyfin_token,
     parse_jellyfin_auth_header,
     server_id_for_keys,
 )
 from hearth_jellyfin.config import JellyfinConfig
 from hearth_jellyfin.mapper import (
+    _container_name,
+    audio_codec_name,
     build_media_sources,
     format_jf_datetime,
     library_to_view_dto,
@@ -104,6 +120,145 @@ from hearth_jellyfin.mapper import (
 
 logger = logging.getLogger("hearth.plugins.jellyfin")
 _STATE_LOCK = LoopAwareLock()
+
+# Audio HLS transcode sessions for /Audio/{id}/universal. Hearth's main HLS
+# session manager always maps a video stream, so it cannot transcode
+# audio-only files; Jamfish nevertheless expects an HLS playlist from the
+# universal endpoint whenever it decides a file cannot direct-play (for
+# example ALAC in an .m4a). Sessions live in the transcode dir and are pruned
+# after an hour without a playlist/segment request.
+_AUDIO_HLS_SESSIONS: dict[str, dict[str, Any]] = {}
+_AUDIO_HLS_MAX_AGE_SECONDS = 3600.0
+_AUDIO_HLS_SEGMENT_RE = re.compile(r"^seg_\d+\.ts$")
+
+
+def _drop_audio_hls_session(session_id: str) -> None:
+    session = _AUDIO_HLS_SESSIONS.pop(session_id, None)
+    if session is None:
+        return
+    proc = session.get("proc")
+    if proc is not None and proc.returncode is None:
+        proc.terminate()
+    shutil.rmtree(session.get("dir"), ignore_errors=True)
+
+
+def _prune_audio_hls_sessions() -> None:
+    now = time.monotonic()
+    for session_id, session in list(_AUDIO_HLS_SESSIONS.items()):
+        if now - float(session.get("last_seen", now)) > _AUDIO_HLS_MAX_AGE_SECONDS:
+            _drop_audio_hls_session(session_id)
+
+
+def _universal_needs_transcode(
+    *,
+    container_param: str | None,
+    max_streaming_bitrate: int | None,
+    source_container: str,
+    source_codec: str,
+    source_bitrate: int | None,
+) -> bool:
+    """Mirror Jellyfin's universal-audio direct-play decision.
+
+    ``container_param`` is the client's ``Container`` query value: either
+    plain containers (``mp3,ogg``) or ``container|codec`` pairs
+    (``mp3|mp3,m4a|aac``) as sent by Gelli-derived clients such as Jamfish.
+    """
+    if max_streaming_bitrate and source_bitrate and source_bitrate > max_streaming_bitrate:
+        return True
+    if not container_param:
+        return False
+    containers: set[str] = set()
+    codecs: set[str] = set()
+    for entry in container_param.split(","):
+        entry = entry.strip().lower()
+        if not entry:
+            continue
+        if "|" in entry:
+            container_part, codec_part = entry.split("|", 1)
+            containers.add(container_part.strip())
+            codecs.add(codec_part.strip())
+        else:
+            containers.add(entry)
+    if source_container.lower() not in containers:
+        return True
+    return bool(codecs) and source_codec.lower() not in codecs
+
+
+async def _start_audio_hls_session(
+    settings: Any,
+    item: MediaItem,
+    media_file: MediaFile,
+    *,
+    start_ticks: int = 0,
+) -> str | None:
+    """Transcode one audio file to HLS (AAC/TS) and return the session id."""
+    _prune_audio_hls_sessions()
+    session_id = uuid.uuid4().hex
+    output_dir = Path(settings.transcode_dir) / f"jf-audio-{session_id}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    playlist = output_dir / "stream.m3u8"
+    cmd = [settings.ffmpeg_binary, "-hide_banner", "-loglevel", "error", "-y"]
+    start_seconds = ticks_to_ms(start_ticks) / 1000.0
+    if start_seconds > 0:
+        cmd += ["-ss", f"{start_seconds:g}"]
+    cmd += [
+        "-i",
+        str(media_file.path),
+        "-vn",
+        "-map",
+        "0:a:0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-f",
+        "hls",
+        "-hls_time",
+        "4",
+        "-hls_list_size",
+        "0",
+        "-hls_playlist_type",
+        "event",
+        "-hls_segment_filename",
+        str(output_dir / "seg_%03d.ts"),
+        str(playlist),
+    ]
+    log_handle = open(output_dir / "ffmpeg.log", "ab")  # noqa: SIM115 - kept for proc lifetime
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=log_handle
+        )
+    except OSError:
+        log_handle.close()
+        shutil.rmtree(output_dir, ignore_errors=True)
+        return None
+    _AUDIO_HLS_SESSIONS[session_id] = {
+        "proc": proc,
+        "dir": output_dir,
+        "item_id": item.id,
+        "last_seen": time.monotonic(),
+    }
+    for _ in range(50):
+        if playlist.is_file():
+            return session_id
+        if proc.returncode is not None:
+            break
+        await asyncio.sleep(0.1)
+    _drop_audio_hls_session(session_id)
+    log_handle.close()
+    return None
+
+
+def _get_audio_hls_session(session_id: str, item_id: str) -> dict[str, Any] | None:
+    _prune_audio_hls_sessions()
+    session = _AUDIO_HLS_SESSIONS.get(session_id)
+    # Accept compact (client) and dashed (stored) item id forms either way.
+    if session is None or str(session.get("item_id", "")).replace("-", "") != item_id.replace(
+        "-", ""
+    ):
+        return None
+    session["last_seen"] = time.monotonic()
+    return session
 
 _JF_TO_HEARTH_TYPES: dict[str, str] = {
     "movie": "movie",
@@ -1830,6 +1985,12 @@ def create_jellyfin_router() -> APIRouter:
         session: SessionDep,
         MediaSourceId: str | None = None,
         container: str | None = None,
+        Container: str | None = None,
+        AudioCodec: str | None = None,
+        TranscodingContainer: str | None = None,
+        TranscodingProtocol: str | None = None,
+        MaxStreamingBitrate: int | None = None,
+        StartTimeTicks: int = 0,
     ) -> Response:
         cfg = _get_config(request)
         if user is None:
@@ -1855,6 +2016,44 @@ def create_jellyfin_router() -> APIRouter:
         if not files:
             raise NotFoundError("Media file not found", code="file_not_found")
         selected = next((f for f in files if f.id == MediaSourceId), files[0])
+        # /Audio/{id}/universal is a negotiation endpoint: clients (Jamfish,
+        # Finamp) state which container/codec pairs they can direct-play and
+        # ask for HLS transcoding otherwise. Serving the raw file there makes
+        # clients that forced an HLS MediaItem try to parse audio bytes as a
+        # playlist and silently play nothing.
+        if (
+            request.method == "GET"
+            and request.url.path.rstrip("/").endswith("/universal")
+            and item.type == "track"
+            and _universal_needs_transcode(
+                container_param=Container,
+                max_streaming_bitrate=MaxStreamingBitrate,
+                source_container=_container_name(selected),
+                source_codec=audio_codec_name(selected),
+                source_bitrate=selected.bit_rate,
+            )
+            and cfg.allow_transcoding
+            and user.allow_transcode
+        ):
+            roots = list(
+                await session.scalars(
+                    select(LibraryPath.path).where(LibraryPath.library_id == item.library_id)
+                )
+            )
+            if not path_is_within_roots(Path(selected.path), roots):
+                raise NotFoundError("Media file not found", code="file_not_found")
+            hls_session_id = await _start_audio_hls_session(
+                settings, item, selected, start_ticks=StartTimeTicks
+            )
+            if hls_session_id is not None:
+                token = parse_jellyfin_auth_header(request).token or ""
+                return RedirectResponse(
+                    url=(
+                        f"/Audio/{item.id}/hls/{hls_session_id}/stream.m3u8"
+                        f"?api_key={quote(token)}"
+                    ),
+                    status_code=status.HTTP_302_FOUND,
+                )
         viewer = Viewer(user=user, item_id=item.id)
         return await stream_media_file(
             selected.id,
@@ -1864,6 +2063,65 @@ def create_jellyfin_router() -> APIRouter:
             settings.stream_chunk_bytes,
             session,
         )
+
+    @router.get("/Audio/{item_id}/hls/{session_id}/{filename}")
+    async def stream_jellyfin_audio_hls(
+        item_id: str,
+        session_id: str,
+        filename: str,
+        request: Request,
+        user: OptionalJellyfinUser,
+    ) -> Response:
+        cfg = _get_config(request)
+        if user is None and not cfg.allow_unauthenticated_streams:
+            raise UnauthorizedError("Authentication required", code="unauthorized")
+        session = _get_audio_hls_session(session_id, item_id)
+        if session is None:
+            raise NotFoundError("Transcode session not found", code="file_not_found")
+        output_dir = Path(session["dir"])
+        if filename == "stream.m3u8":
+            playlist = output_dir / "stream.m3u8"
+            if not playlist.is_file():
+                raise NotFoundError("Transcode playlist not found", code="file_not_found")
+            return FileResponse(
+                playlist,
+                media_type="application/x-mpegURL",
+                headers={"Cache-Control": "no-store"},
+            )
+        if _AUDIO_HLS_SEGMENT_RE.fullmatch(filename):
+            segment = output_dir / filename
+            if not segment.is_file():
+                raise NotFoundError("Transcode segment not found", code="file_not_found")
+            return FileResponse(segment, media_type="video/MP2T")
+        raise NotFoundError("Transcode segment not found", code="file_not_found")
+
+    @router.websocket("/socket")
+    async def jellyfin_socket(websocket: WebSocket) -> None:
+        # Jellyfin clients (Jamfish's API client) open /socket for server
+        # events and drop into a reconnect loop on the SPA fallback / 403.
+        # Hold the connection with periodic keep-alive instead; playback
+        # reporting does not depend on it, but remote-control/noise does.
+        token = (
+            websocket.query_params.get("api_key")
+            or websocket.query_params.get("ApiKey")
+            or websocket.headers.get("x-emby-token")
+        )
+        try:
+            settings = websocket.app.state.settings
+            keys = get_keys(websocket, settings)  # type: ignore[arg-type]
+            if not token:
+                raise UnauthorizedError("Authentication required", code="unauthorized")
+            decode_jellyfin_token(token, settings=settings, key=keys.jwt)
+        except Exception:
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        try:
+            await websocket.send_json({"MessageType": "ForceKeepAlive", "Data": 60})
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            return
 
     @router.get("/Videos/{item_id}/master.m3u8")
     async def stream_jellyfin_hls(

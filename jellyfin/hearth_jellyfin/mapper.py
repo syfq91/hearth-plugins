@@ -210,6 +210,86 @@ def _container_name(media_file: MediaFile) -> str:
     return (media_file.container or "mp4").split(",")[0].strip().lower() or "mp4"
 
 
+# Music files are scanned with mutagen, and the scanner stores the *container*
+# in ``streams_json["codec_name"]`` (``m4a``), never the real codec. An ``.m4a``
+# file is therefore usually AAC but is very often ALAC — reporting ``aac`` for
+# ALAC makes clients direct-play a stream their decoder cannot handle. Probe
+# the MP4 sample entry (cached per path/size) and fall back to bitrate: lossy
+# AAC in MP4 is essentially never encoded above ~800 kbps, while even CD-quality
+# ALAC sits above it.
+_MP4_AUDIO_CODEC_CACHE: dict[tuple[str, int | None], str | None] = {}
+_ALAC_BITRATE_THRESHOLD = 800_000
+_KNOWN_AUDIO_CODECS = {
+    "aac",
+    "ac3",
+    "alac",
+    "ape",
+    "dts",
+    "eac3",
+    "flac",
+    "mp3",
+    "opus",
+    "pcm_s16le",
+    "pcm_s24le",
+    "pcm_s32le",
+    "truehd",
+    "vorbis",
+    "wavpack",
+    "wmav2",
+}
+
+
+def _probe_mp4_audio_codec(media_file: MediaFile) -> str | None:
+    """Return the real MP4 audio codec (``alac``/``aac``/...) via mutagen."""
+    key = (media_file.path, media_file.size_bytes)
+    if key in _MP4_AUDIO_CODEC_CACHE:
+        return _MP4_AUDIO_CODEC_CACHE[key]
+    codec: str | None = None
+    try:
+        from mutagen.mp4 import MP4
+
+        raw = str(getattr(MP4(media_file.path).info, "codec", "") or "").strip().lower()
+        if raw.startswith("mp4a"):
+            codec = "aac"
+        elif raw:
+            codec = raw.split(".")[0]
+    except Exception:
+        codec = None
+    if len(_MP4_AUDIO_CODEC_CACHE) > 512:
+        _MP4_AUDIO_CODEC_CACHE.clear()
+    _MP4_AUDIO_CODEC_CACHE[key] = codec
+    return codec
+
+
+def audio_codec_name(media_file: MediaFile) -> str:
+    """Return the codec a Jellyfin client should believe a music file uses."""
+    container = _container_name(media_file)
+    raw = str((media_file.streams_json or {}).get("codec_name") or "").strip().lower()
+    if raw == "alac" or raw.startswith("mp4a"):
+        return "alac" if raw == "alac" else "aac"
+    if container in {"m4a", "mp4", "m4b", "m4p"}:
+        if raw == "aac":
+            return "aac"
+        probed = _probe_mp4_audio_codec(media_file)
+        if probed:
+            return probed
+        bit_rate = media_file.bit_rate or 0
+        return "alac" if bit_rate >= _ALAC_BITRATE_THRESHOLD else "aac"
+    if raw in _KNOWN_AUDIO_CODECS:
+        return raw
+    codec_by_container = {
+        "flac": "flac",
+        "mp3": "mp3",
+        "ogg": "vorbis",
+        "opus": "opus",
+        "wav": "pcm_s16le",
+        "wv": "wavpack",
+        "ape": "ape",
+        "aac": "aac",
+    }
+    return codec_by_container.get(container) or raw or "aac"
+
+
 def studio_id(network: str) -> str:
     """Return a stable UUID for a studio/network name (NameGuidPair requires one)."""
     return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"hearth:studio:{network}"))
@@ -406,24 +486,10 @@ def build_media_sources(
         # list, so synthesize the single audio stream a Jellyfin server
         # would report. Several clients assume at least one audio track.
         if is_audio and not any(s["Type"] == "Audio" for s in streams):
-            raw_codec = str((media_file.streams_json or {}).get("codec_name") or "").lower()
-            codec_by_container = {
-                "flac": "flac",
-                "m4a": "aac",
-                "mp4": "aac",
-                "aac": "aac",
-                "mp3": "mp3",
-                "ogg": "vorbis",
-                "opus": "opus",
-                "wav": "pcm_s16le",
-            }
             streams.append(
                 {
                     **stream_defaults(),
-                    "Codec": codec_by_container.get(raw_codec)
-                    or codec_by_container.get(container)
-                    or raw_codec
-                    or "aac",
+                    "Codec": audio_codec_name(media_file),
                     "Language": None,
                     "Title": None,
                     "Index": 0,
@@ -463,7 +529,7 @@ def build_media_sources(
                 "Name": media_file.version_label or Path(media_file.path).stem,
                 "IsRemote": False,
                 "RunTimeTicks": run_time_ticks,
-                "SupportsTranscoding": bool(allow_transcoding and is_video),
+                "SupportsTranscoding": bool(allow_transcoding and (is_video or is_audio)),
                 "SupportsDirectStream": True,
                 "SupportsDirectPlay": True,
                 "IsInfiniteStream": False,

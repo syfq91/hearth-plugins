@@ -20,6 +20,7 @@ from hearth_jellyfin.auth import (
 )
 from hearth_jellyfin.mapper import (
     TICKS_PER_SECOND,
+    audio_codec_name,
     format_jf_datetime,
     format_jf_premiere_date,
     media_item_to_dto,
@@ -27,6 +28,7 @@ from hearth_jellyfin.mapper import (
     seconds_to_ticks,
     ticks_to_ms,
 )
+from hearth_jellyfin.router import _universal_needs_transcode
 
 
 def _make_request(headers: dict[str, str], query_string: str = "") -> Request:
@@ -303,3 +305,77 @@ def test_jellyfin_12_4_non_nullable_dto_fields() -> None:
     assert audio_stream["AudioSpatialFormat"] == "None"
     assert audio_stream["VideoRange"] == "Unknown"
     assert audio_stream["VideoRangeType"] == "Unknown"
+
+
+def _music_file(path: str, *, bit_rate: int, codec_name: str = "m4a") -> MediaFile:
+    return MediaFile(
+        id=f"file-{path}",
+        item_id="t-1",
+        path=path,
+        size_bytes=1000,
+        mtime=1.0,
+        partial_hash="h",
+        container=Path(path).suffix.lstrip("."),
+        bit_rate=bit_rate,
+        streams_json={"codec_name": codec_name, "sample_rate": 96000, "channels": 2},
+    )
+
+
+def test_audio_codec_name_detects_alac_m4a() -> None:
+    # Scanner stores the container ("m4a") as codec_name; a 4.6 Mbps .m4a
+    # cannot be lossy AAC and must be reported as ALAC so clients transcode.
+    alac = _music_file("/media/music/unique-alac/track.m4a", bit_rate=4_608_000)
+    assert audio_codec_name(alac) == "alac"
+
+    aac = _music_file("/media/music/unique-aac/track.m4a", bit_rate=256_000)
+    assert audio_codec_name(aac) == "aac"
+
+    mp3 = _music_file("/media/music/unique-mp3/track.mp3", bit_rate=320_000, codec_name="mp3")
+    assert audio_codec_name(mp3) == "mp3"
+
+    explicit = _music_file("/media/music/unique-tagged/track.m4a", bit_rate=1_000_000, codec_name="alac")
+    assert audio_codec_name(explicit) == "alac"
+
+
+def test_universal_needs_transcode_matches_jamfish_profile() -> None:
+    jamfish_containers = "flac|flac,mp3|mp3,opus|opus,m4a|aac,ogg|vorbis,ogg|opus,mka|opus"
+    # ALAC in .m4a: container listed, codec not -> client expects HLS.
+    assert _universal_needs_transcode(
+        container_param=jamfish_containers,
+        max_streaming_bitrate=10_000_000,
+        source_container="m4a",
+        source_codec="alac",
+        source_bitrate=4_608_000,
+    )
+    # Real AAC in .m4a direct-plays.
+    assert not _universal_needs_transcode(
+        container_param=jamfish_containers,
+        max_streaming_bitrate=10_000_000,
+        source_container="m4a",
+        source_codec="aac",
+        source_bitrate=256_000,
+    )
+    # Opus file direct-plays.
+    assert not _universal_needs_transcode(
+        container_param=jamfish_containers,
+        max_streaming_bitrate=10_000_000,
+        source_container="opus",
+        source_codec="opus",
+        source_bitrate=128_000,
+    )
+    # No profile stated -> direct (legacy clients).
+    assert not _universal_needs_transcode(
+        container_param=None,
+        max_streaming_bitrate=None,
+        source_container="m4a",
+        source_codec="alac",
+        source_bitrate=4_608_000,
+    )
+    # Bitrate ceiling alone forces transcode.
+    assert _universal_needs_transcode(
+        container_param="mp3|mp3",
+        max_streaming_bitrate=320_000,
+        source_container="mp3",
+        source_codec="mp3",
+        source_bitrate=4_608_000,
+    )
