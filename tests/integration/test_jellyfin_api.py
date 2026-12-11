@@ -1245,3 +1245,87 @@ async def test_jellyfin_universal_transcodes_alac_for_hls_clients(
     )
     assert direct.status_code == 206
     assert direct.content == audio_bytes[:4]
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_track_cover_art_tag_and_compact_image_id(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    from app.db.models import Album as AlbumModel
+
+    await _setup_admin(api_client)
+    music_lib_id, _ = await _create_library(db_settings, db_sessionmaker, "music", "music")
+
+    poster_path = db_settings.images_dir / "album-cover.png"
+    poster_path.parent.mkdir(parents=True, exist_ok=True)
+    PilImage.new("RGB", (64, 64), color=(200, 40, 40)).save(poster_path)
+
+    album_id = str(uuid.uuid4())
+    image_id = "abc123def4567890abcd1234"
+    track_id = str(uuid.uuid4())
+    async with db_sessionmaker() as session:
+        session.add(
+            MediaItem(
+                id=album_id,
+                library_id=music_lib_id,
+                type="album",
+                title="Queendom",
+                sort_title=sort_title("Queendom"),
+                album=AlbumModel(item_id=album_id),
+                images=[
+                    ImageModel(
+                        id=image_id,
+                        item_id=album_id,
+                        kind="poster",
+                        is_primary=True,
+                        local_path=str(poster_path),
+                        width=64,
+                        height=64,
+                    )
+                ],
+            )
+        )
+        await session.commit()
+        session.add(
+            MediaItem(
+                id=track_id,
+                library_id=music_lib_id,
+                type="track",
+                title="PTT (Paint The Town)",
+                sort_title=sort_title("PTT (Paint The Town)"),
+                track=Track(item_id=track_id, album_id=album_id),
+            )
+        )
+        await session.commit()
+
+    auth_header = {"X-Emby-Authorization": 'MediaBrowser Client="Jamfish", Device="Pixel"'}
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        headers=auth_header,
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    headers = {"X-Emby-Token": login.json()["AccessToken"]}
+
+    detail = await api_client.get(f"/Items/{track_id.replace('-', '')}", headers=headers)
+    assert detail.status_code == 200
+    # Jamfish only requests album art when this tag is present.
+    assert detail.json()["AlbumPrimaryImageTag"] == image_id[:16]
+
+    dashed = await api_client.get(f"/Items/{album_id}/Images/Primary", headers=headers)
+    assert dashed.status_code == 200
+    assert dashed.headers["content-type"] == "image/jpeg"
+
+    compact = await api_client.get(
+        f"/Items/{album_id.replace('-', '')}/Images/Primary", headers=headers
+    )
+    assert compact.status_code == 200
+
+    sized = await api_client.get(
+        f"/Items/{album_id}/Images/Primary",
+        headers=headers,
+        params={"maxHeight": 800},
+    )
+    assert sized.status_code == 200

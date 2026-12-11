@@ -379,3 +379,41 @@ def test_universal_needs_transcode_matches_jamfish_profile() -> None:
         source_codec="mp3",
         source_bitrate=4_608_000,
     )
+
+
+def test_track_dto_exposes_album_primary_image_tag() -> None:
+    from app.db.models import Album, Track
+    from app.db.models import Image as ImageModel
+
+    album_id = "11111111-2222-3333-4444-555555555555"
+    image = ImageModel(
+        id="abc123def4567890abcd1234",
+        item_id=album_id,
+        kind="poster",
+        is_primary=True,
+        local_path="/media/images/cover.jpg",
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    album_item = MediaItem(
+        id=album_id,
+        library_id="lib-1",
+        type="album",
+        title="Queendom",
+        sort_title="queendom",
+        added_at=datetime(2026, 1, 1, tzinfo=UTC),
+        images=[image],
+    )
+    album_row = Album(item_id=album_id, item=album_item)
+    track_item = MediaItem(
+        id="99999999-8888-7777-6666-555555555555",
+        library_id="lib-1",
+        type="track",
+        title="PTT (Paint The Town)",
+        sort_title="ptt",
+        added_at=datetime(2026, 1, 1, tzinfo=UTC),
+        track=Track(item_id="99999999-8888-7777-6666-555555555555", album_id=album_id, album=album_row),
+    )
+    dto = media_item_to_dto(track_item, "srv-1")
+    assert dto["AlbumId"] == album_id
+    # Jamfish gates cover art on this field; null/absent means placeholder art.
+    assert dto["AlbumPrimaryImageTag"] == "abc123def4567890"

@@ -730,6 +730,11 @@ def media_item_to_dto(
         dto["ParentId"] = item.track.album_id or item.library_id
         if item.track.album and item.track.album.item:
             dto["Album"] = item.track.album.item.title
+            # Clients (Jamfish/Gelli) gate cover art on AlbumPrimaryImageTag:
+            # null means "no album image" and they never request one, even
+            # though the album item itself carries a Primary image.
+            album_tags, _ = _image_tags_for_item(list(item.track.album.item.images))
+            dto["AlbumPrimaryImageTag"] = album_tags.get("Primary")
         if item.track.artist and item.track.artist.item:
             dto["Artists"] = [item.track.artist.item.title]
             dto["ArtistItems"] = [

@@ -327,6 +327,10 @@ def _item_load_options() -> list[Any]:
         selectinload(MediaItem.artist),
         selectinload(MediaItem.album).selectinload(Album.artist).selectinload(Artist.item),
         selectinload(MediaItem.track).selectinload(Track.album).selectinload(Album.item),
+        selectinload(MediaItem.track)
+        .selectinload(Track.album)
+        .selectinload(Album.item)
+        .selectinload(MediaItem.images),
         selectinload(MediaItem.track).selectinload(Track.artist).selectinload(Artist.item),
         selectinload(MediaItem.track).selectinload(Track.file),
         selectinload(MediaItem.files),
@@ -1809,6 +1813,7 @@ def create_jellyfin_router() -> APIRouter:
         session: SessionDep,
         image_index: int = 0,
         maxWidth: int = Query(default=400, ge=16, le=4096),
+        maxHeight: int | None = Query(default=None, ge=16, le=4096),
         width: int | None = Query(default=None, ge=16, le=4096),
         format: str = Query(default="jpeg"),
     ) -> FileResponse:
@@ -1834,7 +1839,7 @@ def create_jellyfin_router() -> APIRouter:
         images = list(
             await session.scalars(
                 select(ImageModel)
-                .where(ImageModel.item_id == item_id, ImageModel.kind == kind)
+                .where(ImageModel.item_id == item.id, ImageModel.kind == kind)
                 .order_by(ImageModel.is_primary.desc(), ImageModel.created_at.asc())
             )
         )
@@ -1846,6 +1851,10 @@ def create_jellyfin_router() -> APIRouter:
             raise NotFoundError("Image not found", code="image_not_found")
 
         target_width = width or maxWidth
+        # Clients such as Jamfish size by maxHeight only (square album art);
+        # honour it when no explicit width/maxWidth was given.
+        if width is None and maxWidth == 400 and maxHeight is not None:
+            target_width = maxHeight
         fmt = format.lower()
         if fmt == "jpg":
             fmt = "jpeg"
