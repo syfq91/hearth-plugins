@@ -1680,3 +1680,58 @@ async def test_jellyfin_series_child_count_and_episode_images(
     thumb = await api_client.get(f"/Items/{series_id}/Images/Thumb", headers=headers)
     assert thumb.status_code == 200
     assert thumb.headers["content-type"].startswith("image/")
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_playing_start_handles_null_play_count(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Rows created outside the plugin may have a NULL play_count; starting
+    playback must not fail with a TypeError."""
+    from app.db.models import UserItemState
+
+    await _setup_admin(api_client)
+    lib_id, _ = await _create_library(db_settings, db_sessionmaker, "nullcount", "movie")
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    headers = {"X-Emby-Token": login.json()["AccessToken"]}
+    user_id = login.json()["User"]["Id"]
+
+    item_id = str(uuid.uuid4())
+    async with db_sessionmaker() as session:
+        session.add(
+            MediaItem(
+                id=item_id,
+                library_id=lib_id,
+                type="movie",
+                title="Null Count",
+                sort_title="null count",
+                movie=Movie(item_id=item_id),
+            )
+        )
+        await session.commit()
+        session.add(
+            UserItemState(
+                user_id=user_id,
+                item_id=item_id,
+                play_count=None,
+                played=False,
+                favorite=False,
+                position_ms=0,
+            )
+        )
+        await session.commit()
+
+    res = await api_client.post(
+        "/Sessions/Playing", headers=headers, json={"ItemId": item_id, "PositionTicks": 0}
+    )
+    assert res.status_code == 204
+
+    async with db_sessionmaker() as session:
+        state = await session.get(UserItemState, (user_id, item_id))
+        assert state is not None and state.play_count == 1

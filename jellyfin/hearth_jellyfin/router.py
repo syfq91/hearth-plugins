@@ -2620,7 +2620,8 @@ def create_jellyfin_router() -> APIRouter:
                     or (now - state.last_played_at).total_seconds() >= playback_session_gap_seconds
                 )
                 if gap_exceeded:
-                    state.play_count += 1
+                    # Rows created outside this plugin can have a NULL count.
+                    state.play_count = int(state.play_count or 0) + 1
 
             files = _item_files_for_playback(item)
             primary_file = files[0] if files else None
