@@ -65,6 +65,7 @@ take effect without reloading the plugin.
 | `/wholphin/public`, `/wholphin/homesettings`, `/wholphin/seerrsettings` | Wholphin companion-plugin API (no server-side home layout or Seerr) |
 | `/Playlists`, `/Playlists/{id}/Items`, `/Playlists/{id}/Users/{id}` | Playlist listing and create/add/remove/move |
 | `/Localization/*`, `/Studios`, `/UserImage`, `/ClientLog/Document`, `/Items/{id}/Intros`, `/Items/{id}/ThemeSongs`, `/Items/{id}/InstantMix`, `/Videos/{id}/AdditionalParts`, `/Shows/Upcoming`, `/Videos/ActiveEncodings`, `/Branding/Splashscreen`, `/QuickConnect/*` | Client compatibility shims (empty results, 404, or no-op) |
+| `/Videos/{id}/{source}/Attachments/{index}`, `/FallbackFont/Fonts` | Embedded font attachments (for ASS styling) and fallback-font API |
 | `/UserViews`, `/Items`, `/Items/Latest`, `/Items/Resume` | Library browsing and search |
 | `/Shows/*`, `/Movies/*`, `/Artists`, `/Genres`, `/Search/Hints` | Type-specific browsing |
 | `/Items/{id}/Images/*` | Artwork |
