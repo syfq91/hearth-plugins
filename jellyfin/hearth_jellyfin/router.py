@@ -498,6 +498,32 @@ def _client_supports_external_ass(payload: dict[str, Any]) -> bool:
     return False
 
 
+_BITMAP_SUBTITLE_CODECS = frozenset(
+    {"hdmv_pgs_subtitle", "dvd_subtitle", "dvdsub", "vobsub", "pgs", "pgssub", "xsub"}
+)
+
+
+def _subtitle_requires_burn_in(
+    payload: dict[str, Any], codec: str | None, external_ass: bool
+) -> bool:
+    """Whether the selected subtitle must be burned into the video.
+
+    Bitmap subtitles can never be delivered as text. Styled text subtitles fall
+    back to burn-in when the client has no external ASS renderer (libass), which
+    is the only way to keep the original fonts/positioning during transcoding.
+    """
+    name = (codec or "").lower()
+    if name in _BITMAP_SUBTITLE_CODECS:
+        return True
+    always = bool(
+        payload.get("AlwaysBurnInSubtitleWhenTranscoding")
+        or payload.get("alwaysBurnInSubtitleWhenTranscoding")
+    )
+    if always and name in {"ass", "ssa", "subrip", "srt", "webvtt", "vtt"}:
+        return True
+    return name in {"ass", "ssa"} and not external_ass
+
+
 async def _load_editable_playlist(
     session: AsyncSession, playlist_id: str, user: User
 ) -> Playlist:
@@ -2214,11 +2240,12 @@ def create_jellyfin_router() -> APIRouter:
         if req_transcode is False:
             allow_transcode = False
 
+        external_ass = _client_supports_external_ass(payload)
         sources = build_media_sources(
             item,
             token=header.token,
             allow_transcoding=allow_transcode,
-            external_ass=_client_supports_external_ass(payload),
+            external_ass=external_ass,
         )
         if req_source_id:
             matching = [s for s in sources if s["Id"] == req_source_id]
@@ -2235,6 +2262,40 @@ def create_jellyfin_router() -> APIRouter:
                 src["DefaultAudioStreamIndex"] = int(req_audio_idx)
             if req_sub_idx is not None:
                 src["DefaultSubtitleStreamIndex"] = int(req_sub_idx)
+
+        # Bitmap or client-unsupported styled subtitles must be burned into the
+        # video, which requires transcoding. Mark the stream Encode and include
+        # it in the transcoding URL so the client picks the HLS path.
+        if req_sub_idx is not None and int(req_sub_idx) >= 0 and allow_transcode:
+            sub_index = int(req_sub_idx)
+            for src in sources:
+                subtitle = next(
+                    (
+                        s
+                        for s in src.get("MediaStreams", [])
+                        if s.get("Type") == "Subtitle" and s.get("Index") == sub_index
+                    ),
+                    None,
+                )
+                if subtitle is None:
+                    continue
+                if not _subtitle_requires_burn_in(
+                    payload, subtitle.get("Codec"), external_ass
+                ):
+                    break
+                if not src.get("SupportsTranscoding") or not src.get("TranscodingUrl"):
+                    break
+                subtitle["DeliveryMethod"] = "Encode"
+                src["SupportsDirectPlay"] = False
+                src["SupportsDirectStream"] = False
+                src["DirectStreamUrl"] = None
+                transcode_url = src["TranscodingUrl"]
+                separator = "&" if "?" in transcode_url else "?"
+                src["TranscodingUrl"] = (
+                    f"{transcode_url}{separator}SubtitleStreamIndex={sub_index}"
+                    "&SubtitleMethod=Encode"
+                )
+                break
 
         response: dict[str, Any] = {
             "MediaSources": sources,
@@ -2428,6 +2489,8 @@ def create_jellyfin_router() -> APIRouter:
         session: SessionDep,
         MediaSourceId: str | None = None,
         StartTimeTicks: int = 0,
+        SubtitleStreamIndex: int | None = None,
+        SubtitleMethod: str | None = None,
     ) -> RedirectResponse:
         cfg = _get_config(request)
         if not cfg.allow_transcoding or not user.allow_transcode:
@@ -2461,7 +2524,16 @@ def create_jellyfin_router() -> APIRouter:
             allow_transcode=user.allow_transcode,
         )
         start_seconds = max(0.0, ticks_to_ms(StartTimeTicks) / 1000.0)
-        playback_options = PlaybackOptions(quality="auto")
+        burn_index: int | None = None
+        if SubtitleStreamIndex is not None and SubtitleStreamIndex >= 0:
+            method = (SubtitleMethod or "").lower()
+            if method in {"", "encode", "burnin", "burn_in"}:
+                burn_index = SubtitleStreamIndex
+        playback_options = PlaybackOptions(
+            quality="auto",
+            subtitle_track_index=burn_index,
+            force_burn_in_subtitles=burn_index is not None,
+        )
         plan = evaluate_playback_plan(
             probe_res,
             client_caps,

@@ -1840,6 +1840,111 @@ async def test_jellyfin_media_attachments_expose_embedded_fonts(
 
 
 @pytest.mark.asyncio
+async def test_jellyfin_ass_burn_in_when_client_has_no_libass(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A client without external ASS support must get the subtitle burned in,
+    forcing transcoding, so fonts/styles are preserved."""
+    await _setup_admin(api_client)
+    lib_id, root = await _create_library(db_settings, db_sessionmaker, "burnin", "movie")
+    video_path = root / "Burn In.mkv"
+    video_path.write_bytes(b"0" * 64)
+
+    item_id, file_id = str(uuid.uuid4()), str(uuid.uuid4())
+    async with db_sessionmaker() as session:
+        session.add(
+            MediaItem(
+                id=item_id,
+                library_id=lib_id,
+                type="movie",
+                title="Burn In",
+                sort_title="burn in",
+                movie=Movie(item_id=item_id),
+                files=[
+                    MediaFile(
+                        id=file_id,
+                        item_id=item_id,
+                        path=str(video_path),
+                        size_bytes=64,
+                        mtime=1.0,
+                        partial_hash="burn-hash",
+                        container="matroska",
+                        streams_json={
+                            "streams": [
+                                {
+                                    "index": 0,
+                                    "codec_type": "video",
+                                    "codec_name": "h264",
+                                    "width": 1920,
+                                    "height": 1080,
+                                },
+                                {
+                                    "index": 1,
+                                    "codec_type": "audio",
+                                    "codec_name": "aac",
+                                    "channels": 2,
+                                },
+                                {
+                                    "index": 2,
+                                    "codec_type": "subtitle",
+                                    "codec_name": "ass",
+                                    "language": "eng",
+                                },
+                            ]
+                        },
+                    )
+                ],
+            )
+        )
+        await session.commit()
+
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    headers = {"X-Emby-Token": login.json()["AccessToken"]}
+
+    async def playback_info(payload: dict) -> dict:
+        response = await api_client.post(
+            f"/Items/{item_id}/PlaybackInfo", headers=headers, json=payload
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["MediaSources"][0]
+
+    encode_source = await playback_info(
+        {
+            "SubtitleStreamIndex": 2,
+            "DeviceProfile": {"SubtitleProfiles": [{"Format": "ass", "Method": "Encode"}]},
+        }
+    )
+    encode_subtitle = next(
+        s for s in encode_source["MediaStreams"] if s["Type"] == "Subtitle"
+    )
+    assert encode_subtitle["DeliveryMethod"] == "Encode"
+    assert encode_source["SupportsDirectPlay"] is False
+    assert encode_source["SupportsDirectStream"] is False
+    assert "SubtitleStreamIndex=2" in encode_source["TranscodingUrl"]
+    assert "SubtitleMethod=Encode" in encode_source["TranscodingUrl"]
+
+    # libass-capable client keeps external ASS and direct play.
+    external_source = await playback_info(
+        {
+            "SubtitleStreamIndex": 2,
+            "DeviceProfile": {"SubtitleProfiles": [{"Format": "ass", "Method": "External"}]},
+        }
+    )
+    external_subtitle = next(
+        s for s in external_source["MediaStreams"] if s["Type"] == "Subtitle"
+    )
+    assert external_subtitle["DeliveryMethod"] == "External"
+    assert "Stream.ass" in external_subtitle["DeliveryUrl"]
+    assert external_source["SupportsDirectPlay"] is True
+
+
+@pytest.mark.asyncio
 async def test_jellyfin_playing_start_handles_null_play_count(
     api_client: httpx.AsyncClient,
     db_settings: Settings,

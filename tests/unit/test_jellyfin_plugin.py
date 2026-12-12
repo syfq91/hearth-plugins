@@ -34,6 +34,7 @@ from hearth_jellyfin.mapper import (
 from hearth_jellyfin.router import (
     _client_supports_external_ass,
     _force_keep_alive_message,
+    _subtitle_requires_burn_in,
     _universal_needs_transcode,
 )
 
@@ -538,3 +539,19 @@ def test_build_media_sources_exposes_media_attachments() -> None:
     assert attachment["FileName"] == "Roboto-Medium.ttf"
     assert attachment["MimeType"] == "application/x-truetype-font"
     assert "/Attachments/3" in attachment["DeliveryUrl"]
+
+
+def test_subtitle_burn_in_selection() -> None:
+    # Without libass, styled ASS/SSA must be burned in to keep its fonts/styles.
+    assert _subtitle_requires_burn_in({}, "ass", False) is True
+    assert _subtitle_requires_burn_in({}, "ssa", False) is True
+    # libass-capable clients keep external ASS.
+    assert _subtitle_requires_burn_in({}, "ass", True) is False
+    # Bitmap subtitles cannot be delivered as text.
+    assert _subtitle_requires_burn_in({}, "hdmv_pgs_subtitle", True) is True
+    # Plain text stays external unless the client asks to always burn in.
+    assert _subtitle_requires_burn_in({}, "subrip", False) is False
+    assert (
+        _subtitle_requires_burn_in({"AlwaysBurnInSubtitleWhenTranscoding": True}, "subrip", True)
+        is True
+    )
