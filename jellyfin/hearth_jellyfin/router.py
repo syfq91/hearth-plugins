@@ -2534,6 +2534,45 @@ def create_jellyfin_router() -> APIRouter:
             subtitle_track_index=burn_index,
             force_burn_in_subtitles=burn_index is not None,
         )
+        if burn_index is not None:
+            # Pre-extract the styled ASS so Hearth's burn-in uses it (and the
+            # container fonts) instead of falling back to plain WebVTT.
+            subtitle_streams = [
+                s for s in probe_res.streams if s.codec_type == "subtitle"
+            ]
+            ordinal = next(
+                (
+                    idx
+                    for idx, s in enumerate(subtitle_streams)
+                    if s.index == burn_index
+                ),
+                None,
+            )
+            track = next(
+                (
+                    t
+                    for t in text_subtitle_tracks(probe_res.streams)
+                    if t.ordinal == ordinal
+                ),
+                None,
+            )
+            if track is not None:
+                try:
+                    stat = Path(media_file.path).stat()
+                    burn_cache = embedded_subtitle_cache_dir(
+                        Path(settings.transcode_dir) / "subtitles",
+                        media_file.id,
+                        stat.st_mtime,
+                        stat.st_size,
+                    )
+                    await ensure_embedded_subtitles(
+                        media_file.path,
+                        [track],
+                        burn_cache,
+                        ffmpeg_binary=settings.ffmpeg_binary,
+                    )
+                except Exception:  # noqa: BLE001 - burn-in can fall back to VTT
+                    logger.warning("failed preparing ASS for subtitle burn-in")
         plan = evaluate_playback_plan(
             probe_res,
             client_caps,
