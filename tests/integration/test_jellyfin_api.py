@@ -1570,6 +1570,11 @@ async def test_jellyfin_androidtv_compat_endpoints(
 
     assert (await api_client.get("/Branding/Splashscreen")).status_code == 404
 
+    fonts = await api_client.get("/FallbackFont/Fonts", headers=headers)
+    assert fonts.status_code == 200
+    assert fonts.json() == []
+    assert (await api_client.get("/FallbackFont/Fonts/x.ttf", headers=headers)).status_code == 404
+
 
 @pytest.mark.asyncio
 async def test_jellyfin_series_child_count_and_episode_images(
@@ -1769,6 +1774,69 @@ async def test_jellyfin_ass_subtitles_stay_styled_for_libass_clients(
     assert styled_body.headers["content-type"].startswith("text/x-ssa")
     assert "Dialogue:" in styled_body.text
     assert "{\\b1}" in styled_body.text
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_media_attachments_expose_embedded_fonts(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Embedded MKV fonts (used by ASS styles) are exposed as MediaAttachments
+    with a DeliveryUrl so clients can fetch the original typeface."""
+    await _setup_admin(api_client)
+    lib_id, root = await _create_library(db_settings, db_sessionmaker, "fontlib", "movie")
+    video_path = root / "With Font.mkv"
+    video_path.write_bytes(b"0" * 64)
+
+    item_id, file_id = str(uuid.uuid4()), str(uuid.uuid4())
+    async with db_sessionmaker() as session:
+        session.add(
+            MediaItem(
+                id=item_id,
+                library_id=lib_id,
+                type="movie",
+                title="With Font",
+                sort_title="with font",
+                movie=Movie(item_id=item_id),
+                files=[
+                    MediaFile(
+                        id=file_id,
+                        item_id=item_id,
+                        path=str(video_path),
+                        size_bytes=64,
+                        mtime=1.0,
+                        partial_hash="font-hash",
+                        container="matroska",
+                        streams_json={
+                            "attachments": [
+                                {
+                                    "index": 3,
+                                    "filename": "Roboto-Medium.ttf",
+                                    "mime_type": "application/x-truetype-font",
+                                }
+                            ]
+                        },
+                    )
+                ],
+            )
+        )
+        await session.commit()
+
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    headers = {"X-Emby-Token": login.json()["AccessToken"]}
+
+    info = (
+        await api_client.post(f"/Items/{item_id}/PlaybackInfo", headers=headers, json={})
+    ).json()
+    attachments = info["MediaSources"][0]["MediaAttachments"]
+    assert attachments[0]["Index"] == 3
+    assert attachments[0]["FileName"] == "Roboto-Medium.ttf"
+    assert f"/Videos/{item_id}/{file_id}/Attachments/3" in attachments[0]["DeliveryUrl"]
 
 
 @pytest.mark.asyncio

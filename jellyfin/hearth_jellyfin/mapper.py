@@ -559,6 +559,25 @@ def build_media_sources(
                 else None
             )
 
+        # Embedded container attachments (fonts for ASS/SSA styling). Clients
+        # such as Jellyfin Media Player fetch these to render the original
+        # typeface instead of substituting a system font.
+        media_attachments = [
+            {
+                "Codec": None,
+                "CodecTag": None,
+                "Comment": None,
+                "Index": attachment.index,
+                "FileName": attachment.filename,
+                "MimeType": attachment.mime_type,
+                "DeliveryUrl": (
+                    f"/Videos/{item.id}/{media_file.id}/Attachments/{attachment.index}"
+                    f"?{token_qs.lstrip('&')}"
+                ).rstrip("?"),
+            }
+            for attachment in probe.all_attachments
+        ]
+
         sources.append(
             {
                 "Protocol": "File",
@@ -584,6 +603,7 @@ def build_media_sources(
                 "GenPtsInput": False,
                 "HasSegments": False,
                 "MediaStreams": streams,
+                "MediaAttachments": media_attachments,
                 "Bitrate": media_file.bit_rate,
                 "DefaultAudioStreamIndex": next(
                     (s["Index"] for s in streams if s["Type"] == "Audio" and s["IsDefault"]),

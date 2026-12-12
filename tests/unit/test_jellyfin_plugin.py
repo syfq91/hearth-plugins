@@ -502,3 +502,39 @@ def test_build_media_sources_serves_ass_when_supported() -> None:
 
     assert "Stream.ass" in subtitle_url(True)
     assert "Stream.vtt" in subtitle_url(False)
+
+
+def test_build_media_sources_exposes_media_attachments() -> None:
+    media_file = MediaFile(
+        id="file-font",
+        item_id="movie-font",
+        path="/media/movies/with-font.mkv",
+        size_bytes=100,
+        mtime=1.0,
+        partial_hash="h",
+        container="matroska",
+        streams_json={
+            "attachments": [
+                {
+                    "index": 3,
+                    "filename": "Roboto-Medium.ttf",
+                    "mime_type": "application/x-truetype-font",
+                }
+            ]
+        },
+    )
+    item = MediaItem(
+        id="movie-font",
+        library_id="lib-1",
+        type="movie",
+        title="With Font",
+        sort_title="with font",
+        files=[media_file],
+    )
+
+    source = build_media_sources(item)[0]
+    attachment = source["MediaAttachments"][0]
+    assert attachment["Index"] == 3
+    assert attachment["FileName"] == "Roboto-Medium.ttf"
+    assert attachment["MimeType"] == "application/x-truetype-font"
+    assert "/Attachments/3" in attachment["DeliveryUrl"]

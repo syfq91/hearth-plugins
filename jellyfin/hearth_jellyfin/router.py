@@ -73,6 +73,11 @@ from app.db.models import (
 )
 from app.db.session import SessionDep
 from app.services.libraries import path_is_within_roots
+from app.services.media.attachments import (
+    AttachmentExtractionError,
+    attachment_cache_path,
+    extract_attachment,
+)
 from app.services.media.probe import ProbeResult
 from app.services.playback_state import chapters_from_streams, resolve_watch_state
 from app.services.ratings import is_rating_permitted
@@ -108,6 +113,7 @@ from hearth_jellyfin.auth import (
 from hearth_jellyfin.config import JellyfinConfig
 from hearth_jellyfin.mapper import (
     _container_name,
+    _probe_from_file,
     audio_codec_name,
     build_media_sources,
     display_preferences_dto,
@@ -2619,6 +2625,68 @@ def create_jellyfin_router() -> APIRouter:
             raise NotFoundError("Subtitle not found", code="subtitle_not_found")
         return Response(content=cached, media_type="text/vtt; charset=utf-8")
 
+    @router.get("/Videos/{item_id}/{media_source_id}/Attachments/{index}")
+    async def get_media_attachment(
+        item_id: str,
+        media_source_id: str,
+        index: int,
+        user: JellyfinUser,
+        settings: SettingsDep,
+        session: SessionDep,
+    ) -> FileResponse:
+        """Serve an embedded container attachment (e.g. an ASS font)."""
+        item = await _load_authorized_item(session, user, item_id)
+        files = _item_files_for_playback(item)
+        media_file = next((f for f in files if f.id == media_source_id), None)
+        if media_file is None:
+            raise NotFoundError("Attachment not found", code="attachment_not_found")
+        roots = list(
+            await session.scalars(
+                select(LibraryPath.path).where(LibraryPath.library_id == item.library_id)
+            )
+        )
+        if not path_is_within_roots(Path(media_file.path), roots):
+            raise NotFoundError("Attachment not found", code="attachment_not_found")
+
+        probe_res = _probe_from_file(media_file)
+        attachment = next(
+            (att for att in probe_res.all_attachments if att.index == index), None
+        )
+        if attachment is None:
+            raise NotFoundError("Attachment not found", code="attachment_not_found")
+
+        media_type = attachment.mime_type or "application/octet-stream"
+        if media_type.lower() == "application/octet-stream" and attachment.filename:
+            media_type = {
+                ".ttf": "font/ttf",
+                ".otf": "font/otf",
+                ".ttc": "font/collection",
+                ".woff": "font/woff",
+                ".woff2": "font/woff2",
+            }.get(Path(attachment.filename).suffix.lower(), media_type)
+
+        fonts_dir = Path(settings.transcode_dir) / "fonts"
+        cache_path = attachment_cache_path(fonts_dir, media_file.id, index)
+        try:
+            await extract_attachment(
+                Path(media_file.path),
+                attachment,
+                cache_path,
+                ffmpeg_binary=settings.ffmpeg_binary,
+            )
+        except AttachmentExtractionError as exc:
+            raise NotFoundError(
+                "Attachment could not be extracted", code="attachment_not_found"
+            ) from exc
+        return FileResponse(
+            cache_path,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "private, max-age=86400, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     # ------------------------------------------------------------------
     # Sessions & Playback Progress / UserData
     # ------------------------------------------------------------------
@@ -3139,6 +3207,16 @@ def create_jellyfin_router() -> APIRouter:
     @router.get("/Branding/Splashscreen")
     async def get_branding_splashscreen() -> Response:
         raise NotFoundError("Splashscreen not available", code="not_found")
+
+    @router.get("/FallbackFont/Fonts")
+    async def get_fallback_fonts(_user: JellyfinUser) -> list[Any]:
+        # No admin-configured fallback font library. Embedded fonts are served
+        # per media via MediaAttachments/Attachments instead.
+        return []
+
+    @router.get("/FallbackFont/Fonts/{name}")
+    async def get_fallback_font(name: str, _user: JellyfinUser) -> Response:
+        raise NotFoundError("Fallback font not found", code="not_found")
 
     # ------------------------------------------------------------------
     # Playlists
