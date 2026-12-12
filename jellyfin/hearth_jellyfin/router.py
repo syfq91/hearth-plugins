@@ -471,6 +471,27 @@ def _split_query_ids(values: list[str] | None) -> list[str]:
     return ids
 
 
+def _client_supports_external_ass(payload: dict[str, Any]) -> bool:
+    """Return True when the client's device profile accepts external ASS/SSA.
+
+    Android TV with libass enabled advertises ASS/SSA as an External subtitle
+    format; the URL then needs to point at real ASS so the renderer keeps the
+    styling instead of receiving a flattened WebVTT conversion.
+    """
+    profile = payload.get("DeviceProfile") or payload.get("deviceProfile") or {}
+    if not isinstance(profile, dict):
+        return False
+    subtitle_profiles = profile.get("SubtitleProfiles") or profile.get("subtitleProfiles") or []
+    for entry in subtitle_profiles:
+        if not isinstance(entry, dict):
+            continue
+        fmt = str(entry.get("Format") or entry.get("format") or "").lower()
+        method = str(entry.get("Method") or entry.get("method") or "").lower()
+        if fmt in {"ass", "ssa"} and method == "external":
+            return True
+    return False
+
+
 async def _load_editable_playlist(
     session: AsyncSession, playlist_id: str, user: User
 ) -> Playlist:
@@ -2191,6 +2212,7 @@ def create_jellyfin_router() -> APIRouter:
             item,
             token=header.token,
             allow_transcoding=allow_transcode,
+            external_ass=_client_supports_external_ass(payload),
         )
         if req_source_id:
             matching = [s for s in sources if s["Id"] == req_source_id]
@@ -2498,6 +2520,7 @@ def create_jellyfin_router() -> APIRouter:
 
         target_fmt = fmt.lower().lstrip(".")
         wants_srt = target_fmt == "srt"
+        wants_ass = target_fmt == "ass"
 
         if subId:
             sub_ref = decode_subtitle_id(subId)
@@ -2509,6 +2532,8 @@ def create_jellyfin_router() -> APIRouter:
             raw_bytes = sub_path.read_bytes()
             text = decode_subtitle_bytes(raw_bytes)
             src_suffix = sub_path.suffix.lower() or ".srt"
+            if wants_ass and src_suffix in {".ass", ".ssa"}:
+                return Response(content=text, media_type="text/x-ssa; charset=utf-8")
             if wants_srt and src_suffix == ".srt":
                 return Response(content=text, media_type="application/x-subrip; charset=utf-8")
             vtt = text if src_suffix == ".vtt" else convert_to_webvtt(text, src_suffix)
@@ -2527,6 +2552,30 @@ def create_jellyfin_router() -> APIRouter:
         if track is None or ordinal is None:
             raise NotFoundError("Subtitle not found", code="subtitle_not_found")
 
+        cache_dir = embedded_subtitle_cache_dir(
+            settings.data_dir / "cache" / "subtitles",
+            media_file.id,
+            media_file.mtime,
+            media_file.size_bytes,
+        )
+        if wants_ass:
+            await ensure_embedded_subtitles(
+                media_file.path,
+                [track],
+                cache_dir,
+                ffmpeg_binary=settings.ffmpeg_binary,
+            )
+            cached_ass = await read_embedded_subtitle(cache_dir, track.ordinal, "ass")
+            if cached_ass is None:
+                cached_ass = await extract_embedded_subtitle(
+                    media_file.path,
+                    track.ordinal,
+                    "ass",
+                )
+            if cached_ass is not None:
+                return Response(content=cached_ass, media_type="text/x-ssa; charset=utf-8")
+            # Fall through to WebVTT when ASS extraction is unavailable.
+
         if wants_srt:
             extracted_srt = await extract_embedded_subtitle(
                 media_file.path,
@@ -2537,12 +2586,6 @@ def create_jellyfin_router() -> APIRouter:
                 raise NotFoundError("Subtitle not found", code="subtitle_not_found")
             return Response(content=extracted_srt, media_type="application/x-subrip; charset=utf-8")
 
-        cache_dir = embedded_subtitle_cache_dir(
-            settings.data_dir / "cache" / "subtitles",
-            media_file.id,
-            media_file.mtime,
-            media_file.size_bytes,
-        )
         await ensure_embedded_subtitles(
             media_file.path,
             [track],

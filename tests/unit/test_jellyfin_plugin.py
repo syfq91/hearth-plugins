@@ -22,6 +22,7 @@ from hearth_jellyfin.auth import (
 from hearth_jellyfin.mapper import (
     TICKS_PER_SECOND,
     audio_codec_name,
+    build_media_sources,
     display_preferences_dto,
     format_jf_datetime,
     format_jf_premiere_date,
@@ -30,7 +31,11 @@ from hearth_jellyfin.mapper import (
     seconds_to_ticks,
     ticks_to_ms,
 )
-from hearth_jellyfin.router import _force_keep_alive_message, _universal_needs_transcode
+from hearth_jellyfin.router import (
+    _client_supports_external_ass,
+    _force_keep_alive_message,
+    _universal_needs_transcode,
+)
 
 
 def _make_request(headers: dict[str, str], query_string: str = "") -> Request:
@@ -450,3 +455,50 @@ def test_force_keep_alive_message_includes_message_id() -> None:
     # The Jellyfin SDK deserializer requires MessageId (a UUID); without it
     # clients throw on the frame and crash.
     uuid.UUID(message["MessageId"])
+
+
+def test_client_supports_external_ass_detection() -> None:
+    def profile(*entries: tuple[str, str]) -> dict[str, object]:
+        return {
+            "DeviceProfile": {
+                "SubtitleProfiles": [
+                    {"Format": fmt, "Method": method} for fmt, method in entries
+                ]
+            }
+        }
+
+    assert _client_supports_external_ass(profile(("ass", "External"))) is True
+    assert _client_supports_external_ass(profile(("ssa", "external"))) is True
+    assert _client_supports_external_ass(profile(("ass", "Encode"))) is False
+    assert _client_supports_external_ass(profile(("vtt", "External"))) is False
+    assert _client_supports_external_ass({}) is False
+
+
+def test_build_media_sources_serves_ass_when_supported() -> None:
+    subtitle_stream = {"index": 2, "codec_type": "subtitle", "codec_name": "ass"}
+    media_file = MediaFile(
+        id="file-ass",
+        item_id="movie-ass",
+        path="/media/movies/with-ass.mkv",
+        size_bytes=100,
+        mtime=1.0,
+        partial_hash="h",
+        container="matroska",
+        streams_json={"streams": [subtitle_stream]},
+    )
+    item = MediaItem(
+        id="movie-ass",
+        library_id="lib-1",
+        type="movie",
+        title="With ASS",
+        sort_title="with ass",
+        files=[media_file],
+    )
+
+    def subtitle_url(external_ass: bool) -> str:
+        source = build_media_sources(item, external_ass=external_ass)[0]
+        subtitle = next(s for s in source["MediaStreams"] if s["Type"] == "Subtitle")
+        return subtitle["DeliveryUrl"]
+
+    assert "Stream.ass" in subtitle_url(True)
+    assert "Stream.vtt" in subtitle_url(False)

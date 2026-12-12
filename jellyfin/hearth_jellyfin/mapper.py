@@ -396,6 +396,7 @@ def build_media_sources(
     *,
     token: str | None = None,
     allow_transcoding: bool = True,
+    external_ass: bool = False,
 ) -> list[dict[str, Any]]:
     """Build Jellyfin MediaSourceInfo entries from an item's registered MediaFiles."""
     sources: list[dict[str, Any]] = []
@@ -464,6 +465,13 @@ def build_media_sources(
                     }
                 )
             elif stream.codec_type == "subtitle":
+                sub_codec = (stream.codec_name or "subrip").lower()
+                is_text_sub = sub_codec in {"subrip", "srt", "ass", "ssa", "webvtt", "vtt"}
+                # Clients with a libass renderer (Android TV) declare ASS/SSA as
+                # externally supported; serve the styled ASS instead of the
+                # plain WebVTT conversion. The URL extension selects the
+                # parser, so it must match the delivered format.
+                sub_fmt = "ass" if external_ass and sub_codec in {"ass", "ssa"} else "vtt"
                 streams.append(
                     {
                         **stream_defaults(is_subtitle=True),
@@ -475,13 +483,10 @@ def build_media_sources(
                         "IsForced": stream.is_forced,
                         "Type": "Subtitle",
                         "IsExternal": False,
-                        "DeliveryMethod": "External"
-                        if (stream.codec_name or "").lower()
-                        in {"subrip", "srt", "ass", "ssa", "webvtt", "vtt"}
-                        else "Embed",
+                        "DeliveryMethod": "External" if is_text_sub else "Embed",
                         "DeliveryUrl": (
-                            f"/Videos/{item.id}/{media_file.id}/Subtitles/{stream_index}/0/Stream.vtt"
-                            f"?{token_qs.lstrip('&')}"
+                            f"/Videos/{item.id}/{media_file.id}/Subtitles/{stream_index}/0/"
+                            f"Stream.{sub_fmt}?{token_qs.lstrip('&')}"
                         ).rstrip("?"),
                     }
                 )
@@ -492,10 +497,16 @@ def build_media_sources(
             for sub_path in discover_subtitles(media_file.path):
                 sub_id = encode_subtitle_id(media_file.id, sub_path.name)
                 lang = subtitle_language(media_file.path, sub_path)
+                sidecar_codec = sub_path.suffix.lstrip(".").lower() or "srt"
+                sidecar_fmt = (
+                    "ass"
+                    if external_ass and sidecar_codec in {"ass", "ssa"}
+                    else "vtt"
+                )
                 streams.append(
                     {
                         **stream_defaults(is_subtitle=True),
-                        "Codec": sub_path.suffix.lstrip(".").lower() or "srt",
+                        "Codec": sidecar_codec,
                         "Language": lang,
                         "Title": sub_path.stem,
                         "Index": next_idx,
@@ -505,8 +516,8 @@ def build_media_sources(
                         "IsExternal": True,
                         "DeliveryMethod": "External",
                         "DeliveryUrl": (
-                            f"/Videos/{item.id}/{media_file.id}/Subtitles/{next_idx}/0/Stream.vtt"
-                            f"?subId={quote(sub_id)}{token_qs}"
+                            f"/Videos/{item.id}/{media_file.id}/Subtitles/{next_idx}/0/"
+                            f"Stream.{sidecar_fmt}?subId={quote(sub_id)}{token_qs}"
                         ),
                     }
                 )

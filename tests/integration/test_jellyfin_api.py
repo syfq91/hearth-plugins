@@ -1683,6 +1683,95 @@ async def test_jellyfin_series_child_count_and_episode_images(
 
 
 @pytest.mark.asyncio
+async def test_jellyfin_ass_subtitles_stay_styled_for_libass_clients(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A client that declares external ASS support must get the raw ASS (with
+    styles) instead of the flattening WebVTT conversion."""
+    await _setup_admin(api_client)
+    lib_id, root = await _create_library(db_settings, db_sessionmaker, "asslib", "movie")
+
+    video_path = root / "Styled (2024).mkv"
+    video_path.write_bytes(b"0" * 64)
+    ass_path = root / "Styled (2024).en.ass"
+    ass_content = (
+        "[Script Info]\nScriptType: v4.00+\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,{\\b1}Styled{\\b0} line\n"
+    )
+    ass_path.write_text(ass_content, encoding="utf-8")
+
+    item_id, file_id = str(uuid.uuid4()), str(uuid.uuid4())
+    async with db_sessionmaker() as session:
+        session.add(
+            MediaItem(
+                id=item_id,
+                library_id=lib_id,
+                type="movie",
+                title="Styled",
+                sort_title="styled",
+                movie=Movie(item_id=item_id),
+                files=[
+                    MediaFile(
+                        id=file_id,
+                        item_id=item_id,
+                        path=str(video_path),
+                        size_bytes=64,
+                        mtime=1.0,
+                        partial_hash="ass-hash",
+                        container="matroska",
+                        sidecar_subtitles=True,
+                    )
+                ],
+            )
+        )
+        await session.commit()
+
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    headers = {"X-Emby-Token": login.json()["AccessToken"]}
+
+    def subtitle_stream(info: dict) -> dict:
+        return next(
+            s
+            for s in info["MediaSources"][0]["MediaStreams"]
+            if s["Type"] == "Subtitle"
+        )
+
+    # Default client: flattened WebVTT.
+    plain_info = (
+        await api_client.post(f"/Items/{item_id}/PlaybackInfo", headers=headers, json={})
+    ).json()
+    plain = subtitle_stream(plain_info)
+    assert "Stream.vtt" in plain["DeliveryUrl"]
+    plain_body = await api_client.get(plain["DeliveryUrl"])
+    assert plain_body.status_code == 200
+    assert "Dialogue:" not in plain_body.text
+
+    # libass-capable client: raw ASS with styles preserved.
+    styled_info = (
+        await api_client.post(
+            f"/Items/{item_id}/PlaybackInfo",
+            headers=headers,
+            json={"DeviceProfile": {"SubtitleProfiles": [{"Format": "ass", "Method": "External"}]}},
+        )
+    ).json()
+    styled = subtitle_stream(styled_info)
+    assert "Stream.ass" in styled["DeliveryUrl"]
+    styled_body = await api_client.get(styled["DeliveryUrl"])
+    assert styled_body.status_code == 200
+    assert styled_body.headers["content-type"].startswith("text/x-ssa")
+    assert "Dialogue:" in styled_body.text
+    assert "{\\b1}" in styled_body.text
+
+
+@pytest.mark.asyncio
 async def test_jellyfin_playing_start_handles_null_play_count(
     api_client: httpx.AsyncClient,
     db_settings: Settings,
