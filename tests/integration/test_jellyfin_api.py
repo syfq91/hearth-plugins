@@ -1663,6 +1663,11 @@ async def test_jellyfin_series_child_count_and_episode_images(
     assert episode["ParentBackdropImageTags"] == series["BackdropImageTags"]
     # No season thumb exists, so the episode falls back to the series backdrop.
     assert episode["ParentThumbImageTag"] == series["BackdropImageTags"][0]
+    # The episode advertises a Primary image served from the series artwork.
+    assert episode["ImageTags"]["Primary"] == series["BackdropImageTags"][0]
+    episode_image = await api_client.get(f"/Items/{episode_id}/Images/Primary", headers=headers)
+    assert episode_image.status_code == 200
+    assert episode_image.headers["content-type"].startswith("image/")
 
     next_up = await api_client.get(
         "/Shows/NextUp", headers=headers, params={"seriesId": series_id}

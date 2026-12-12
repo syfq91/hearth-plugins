@@ -2079,6 +2079,26 @@ def create_jellyfin_router() -> APIRouter:
             )
             if images:
                 break
+        if not images and item.type == "episode":
+            # Episodes have no artwork of their own; serve the series backdrop
+            # or poster so episode cards and thumbnails are not blank.
+            episode_row = await session.scalar(
+                select(Episode).where(Episode.item_id == item.id)
+            )
+            if episode_row is not None and episode_row.series_id:
+                for candidate in ("backdrop", "poster"):
+                    images = list(
+                        await session.scalars(
+                            select(ImageModel)
+                            .where(
+                                ImageModel.item_id == episode_row.series_id,
+                                ImageModel.kind == candidate,
+                            )
+                            .order_by(ImageModel.is_primary.desc(), ImageModel.created_at.asc())
+                        )
+                    )
+                    if images:
+                        break
         if not images or image_index < 0 or image_index >= len(images):
             raise NotFoundError("Image not found", code="image_not_found")
 

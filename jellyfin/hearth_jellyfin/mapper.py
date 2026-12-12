@@ -771,6 +771,15 @@ def media_item_to_dto(
             elif series_item is not None and series_backdrops:
                 dto["ParentThumbItemId"] = series_item.id
                 dto["ParentThumbImageTag"] = series_backdrops[0]
+            # Episodes rarely have their own thumbnail. Expose the series
+            # backdrop as the item primary so clients that request the episode's
+            # Primary image still render artwork (served by the image endpoint).
+            if series_item is not None and "Primary" not in dto["ImageTags"]:
+                fallback_tag = (
+                    series_backdrops[0] if series_backdrops else series_tags.get("Primary")
+                )
+                if fallback_tag:
+                    dto["ImageTags"]["Primary"] = fallback_tag
         if item.episode.air_date:
             dto["PremiereDate"] = format_jf_premiere_date(item.episode.air_date)
 
