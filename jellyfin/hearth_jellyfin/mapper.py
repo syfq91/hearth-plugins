@@ -198,6 +198,36 @@ def user_to_dto(user: User, server_id: str) -> dict[str, Any]:
     }
 
 
+def display_preferences_dto(
+    display_preferences_id: str,
+    *,
+    client: str = "",
+) -> dict[str, Any]:
+    """Build a Jellyfin ``DisplayPreferencesDto``.
+
+    Clients such as Wholphin fetch display preferences while building the home
+    feed; a missing route falls through to Hearth's HTML page and the client's
+    deserializer fails. The plugin keeps no per-client UI state, so return
+    Jellyfin's defaults — the round-trip only needs to succeed.
+    """
+    return {
+        "Id": display_preferences_id,
+        "ViewType": "emby",
+        "SortBy": "SortName",
+        "IndexBy": "",
+        "RememberIndexing": False,
+        "PrimaryImageHeight": 250,
+        "PrimaryImageWidth": 250,
+        "CustomPrefs": {},
+        "ScrollDirection": "Vertical",
+        "ShowBackdrop": True,
+        "RememberSorting": True,
+        "SortOrder": "Ascending",
+        "ShowSidebar": True,
+        "Client": client,
+    }
+
+
 def _container_name(media_file: MediaFile) -> str:
     """Return the Jellyfin container name for a file.
 

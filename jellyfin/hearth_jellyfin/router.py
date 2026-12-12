@@ -110,6 +110,7 @@ from hearth_jellyfin.mapper import (
     _container_name,
     audio_codec_name,
     build_media_sources,
+    display_preferences_dto,
     format_jf_datetime,
     library_to_view_dto,
     media_item_to_dto,
@@ -756,6 +757,28 @@ def create_jellyfin_router() -> APIRouter:
         if target is None:
             raise NotFoundError("User not found", code="user_not_found")
         return user_to_dto(target, server_id_for_keys(keys))
+
+    # ------------------------------------------------------------------
+    # Display preferences
+    # ------------------------------------------------------------------
+
+    @router.get("/DisplayPreferences/{display_preferences_id}")
+    async def get_display_preferences(
+        display_preferences_id: str,
+        _user: JellyfinUser,
+        client: str | None = None,
+    ) -> dict[str, Any]:
+        return display_preferences_dto(display_preferences_id, client=client or "")
+
+    @router.post(
+        "/DisplayPreferences/{display_preferences_id}",
+        status_code=status.HTTP_204_NO_CONTENT,
+    )
+    async def update_display_preferences(
+        display_preferences_id: str,
+        _user: JellyfinUser,
+    ) -> Response:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     # ------------------------------------------------------------------
     # Views / Libraries
@@ -2106,24 +2129,26 @@ def create_jellyfin_router() -> APIRouter:
 
     @router.websocket("/socket")
     async def jellyfin_socket(websocket: WebSocket) -> None:
-        # Jellyfin clients (Jamfish's API client) open /socket for server
-        # events and drop into a reconnect loop on the SPA fallback / 403.
-        # Hold the connection with periodic keep-alive instead; playback
-        # reporting does not depend on it, but remote-control/noise does.
+        # Jellyfin clients (Jamfish, Wholphin) open /socket for server events
+        # and drop into a reconnect loop when the upgrade is rejected. Resolve
+        # the token from every location clients use — query string and the
+        # MediaBrowser Authorization header — and hold the connection with
+        # keep-alives. A token-less socket is accepted: it carries no user data,
+        # and rejecting it is what caused the endless 403 retries.
         token = (
             websocket.query_params.get("api_key")
             or websocket.query_params.get("ApiKey")
             or websocket.headers.get("x-emby-token")
+            or parse_jellyfin_auth_header(websocket).token  # type: ignore[arg-type]
         )
-        try:
-            settings = websocket.app.state.settings
-            keys = get_keys(websocket, settings)  # type: ignore[arg-type]
-            if not token:
-                raise UnauthorizedError("Authentication required", code="unauthorized")
-            decode_jellyfin_token(token, settings=settings, key=keys.jwt)
-        except Exception:
-            await websocket.close(code=1008)
-            return
+        if token:
+            try:
+                settings = websocket.app.state.settings
+                keys = get_keys(websocket, settings)  # type: ignore[arg-type]
+                decode_jellyfin_token(token, settings=settings, key=keys.jwt)
+            except Exception:
+                await websocket.close(code=1008)
+                return
         await websocket.accept()
         try:
             await websocket.send_json({"MessageType": "ForceKeepAlive", "Data": 60})

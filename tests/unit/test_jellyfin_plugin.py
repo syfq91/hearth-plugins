@@ -21,6 +21,7 @@ from hearth_jellyfin.auth import (
 from hearth_jellyfin.mapper import (
     TICKS_PER_SECOND,
     audio_codec_name,
+    display_preferences_dto,
     format_jf_datetime,
     format_jf_premiere_date,
     media_item_to_dto,
@@ -421,3 +422,21 @@ def test_track_dto_exposes_album_primary_image_tag() -> None:
     assert dto["AlbumId"] == album_id
     # Jamfish gates cover art on this field; null/absent means placeholder art.
     assert dto["AlbumPrimaryImageTag"] == "abc123def4567890"
+
+
+def test_display_preferences_dto_has_required_fields() -> None:
+    dto = display_preferences_dto("abc123", client="Wholphin")
+    assert dto["Id"] == "abc123"
+    assert dto["Client"] == "Wholphin"
+    # Non-nullable in the Jellyfin Kotlin SDK; omitting them fails deserialization.
+    assert {
+        "RememberIndexing",
+        "PrimaryImageHeight",
+        "PrimaryImageWidth",
+        "CustomPrefs",
+        "ScrollDirection",
+        "ShowBackdrop",
+        "RememberSorting",
+        "SortOrder",
+        "ShowSidebar",
+    }.issubset(dto)

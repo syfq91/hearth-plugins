@@ -1329,3 +1329,41 @@ async def test_jellyfin_track_cover_art_tag_and_compact_image_id(
         params={"maxHeight": 800},
     )
     assert sized.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_display_preferences_round_trip(
+    api_client: httpx.AsyncClient,
+) -> None:
+    """Wholphin fetches DisplayPreferences on startup and fails to deserialize
+    Hearth's HTML fallback; the plugin must answer with a JSON DTO instead."""
+    await _setup_admin(api_client)
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    headers = {"X-Emby-Token": login.json()["AccessToken"]}
+    prefs_id = login.json()["User"]["Id"].replace("-", "")
+
+    res = await api_client.get(
+        f"/DisplayPreferences/{prefs_id}",
+        headers=headers,
+        params={"client": "Wholphin"},
+    )
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("application/json")
+    data = res.json()
+    assert data["Id"] == prefs_id
+    assert data["Client"] == "Wholphin"
+    assert data["CustomPrefs"] == {}
+    assert {"ScrollDirection", "SortOrder", "PrimaryImageWidth"}.issubset(data)
+
+    # POST is persisted as a no-op; clients expect 204 and stop retrying.
+    saved = await api_client.post(
+        f"/DisplayPreferences/{prefs_id}", headers=headers, json=data
+    )
+    assert saved.status_code == 204
+
+    # Unauthenticated requests are still rejected.
+    assert (await api_client.get(f"/DisplayPreferences/{prefs_id}")).status_code == 401
