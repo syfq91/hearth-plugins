@@ -62,6 +62,7 @@ take effect without reloading the plugin.
 | `/System/Info`, `/System/Ping`, `/Branding/*`, `/QuickConnect/Enabled` | Server discovery |
 | `/Users/AuthenticateByName`, `/Sessions/Logout`, `/Users/{id}` | Authentication and accounts |
 | `/DisplayPreferences/{id}` | Per-user display preferences (served as Jellyfin defaults) |
+| `/wholphin/public`, `/wholphin/homesettings`, `/wholphin/seerrsettings` | Wholphin companion-plugin API (no server-side home layout or Seerr) |
 | `/UserViews`, `/Items`, `/Items/Latest`, `/Items/Resume` | Library browsing and search |
 | `/Shows/*`, `/Movies/*`, `/Artists`, `/Genres`, `/Search/Hints` | Type-specific browsing |
 | `/Items/{id}/Images/*` | Artwork |

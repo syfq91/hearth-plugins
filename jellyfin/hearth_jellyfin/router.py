@@ -781,6 +781,28 @@ def create_jellyfin_router() -> APIRouter:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     # ------------------------------------------------------------------
+    # Wholphin companion plugin
+    # ------------------------------------------------------------------
+
+    @router.get("/wholphin/public")
+    async def wholphin_public() -> Response:
+        # Wholphin probes this to decide whether its companion Jellyfin plugin
+        # is installed. Answer so it stops treating Hearth's SPA HTML as the
+        # plugin response and failing to deserialize it.
+        return Response(status_code=status.HTTP_200_OK)
+
+    @router.get("/wholphin/homesettings")
+    async def wholphin_home_settings(_user: JellyfinUser) -> dict[str, Any]:
+        # No server-defined home layout: empty rows make Wholphin fall back to
+        # the default rows it derives from the user's libraries.
+        return {"version": 1, "rows": []}
+
+    @router.get("/wholphin/seerrsettings")
+    async def wholphin_seerr_settings(_user: JellyfinUser) -> dict[str, Any]:
+        # Seerr is not integrated; 404 makes Wholphin treat it as unconfigured.
+        raise NotFoundError("Seerr is not configured", code="not_found")
+
+    # ------------------------------------------------------------------
     # Views / Libraries
     # ------------------------------------------------------------------
 

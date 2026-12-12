@@ -1367,3 +1367,33 @@ async def test_jellyfin_display_preferences_round_trip(
 
     # Unauthenticated requests are still rejected.
     assert (await api_client.get(f"/DisplayPreferences/{prefs_id}")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_wholphin_companion_endpoints(
+    api_client: httpx.AsyncClient,
+) -> None:
+    """Wholphin probes its companion plugin routes; Hearth must answer with JSON
+    (or 404) instead of the SPA HTML that breaks the client's deserializer."""
+    # The install probe is anonymous and only needs to succeed.
+    assert (await api_client.get("/wholphin/public")).status_code == 200
+
+    await _setup_admin(api_client)
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    headers = {"X-Emby-Token": login.json()["AccessToken"]}
+
+    home = await api_client.get("/wholphin/homesettings", headers=headers)
+    assert home.status_code == 200
+    assert home.headers["content-type"].startswith("application/json")
+    # Empty rows make Wholphin fall back to its default home layout.
+    assert home.json() == {"version": 1, "rows": []}
+
+    seerr = await api_client.get("/wholphin/seerrsettings", headers=headers)
+    assert seerr.status_code == 404
+
+    # Authenticated routes still reject anonymous callers.
+    assert (await api_client.get("/wholphin/homesettings")).status_code == 401
