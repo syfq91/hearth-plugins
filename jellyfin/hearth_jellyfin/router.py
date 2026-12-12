@@ -40,7 +40,7 @@ from app.core.deps import (
     get_keys,
     user_can_access_library,
 )
-from app.core.errors import NotFoundError, RateLimitError, UnauthorizedError
+from app.core.errors import NotFoundError, RateLimitError, UnauthorizedError, ValidationError
 from app.core.locks import LoopAwareLock
 from app.core.passwords import verify_password_async
 from app.core.tokens import create_media_token
@@ -114,6 +114,7 @@ from hearth_jellyfin.mapper import (
     format_jf_datetime,
     library_to_view_dto,
     media_item_to_dto,
+    studio_id,
     ticks_to_ms,
     user_data_dto,
     user_to_dto,
@@ -433,6 +434,49 @@ def _resolve_target_user_id(requested_user_id: str, current_user: User) -> str:
     raise NotFoundError("User not found", code="user_not_found")
 
 
+def _empty_item_result(start_index: int = 0) -> dict[str, Any]:
+    """Return an empty Jellyfin ``BaseItemDtoQueryResult``."""
+    return {"Items": [], "TotalRecordCount": 0, "StartIndex": start_index}
+
+
+def _split_query_ids(values: list[str] | None) -> list[str]:
+    """Flatten repeated/comma-separated query values into a list of IDs."""
+    ids: list[str] = []
+    for value in values or []:
+        ids.extend(part.strip() for part in value.split(",") if part.strip())
+    return ids
+
+
+async def _load_editable_playlist(
+    session: AsyncSession, playlist_id: str, user: User
+) -> Playlist:
+    """Load a playlist the user may modify, or raise 404."""
+    playlist = await session.get(Playlist, playlist_id)
+    if playlist is None or (user.role != "admin" and playlist.user_id != user.id):
+        raise NotFoundError("Playlist not found", code="playlist_not_found")
+    return playlist
+
+
+async def _compact_playlist_positions(session: AsyncSession, playlist_id: str) -> None:
+    """Renumber a playlist's entries 0..n-1 using a two-phase update.
+
+    SQLite enforces UNIQUE(playlist_id, position), so positions are moved to
+    negative values and flushed before the final contiguous values are set.
+    """
+    entries = list(
+        await session.scalars(
+            select(PlaylistItem)
+            .where(PlaylistItem.playlist_id == playlist_id)
+            .order_by(PlaylistItem.position.asc())
+        )
+    )
+    for index, entry in enumerate(entries):
+        entry.position = -(index + 1)
+    await session.flush()
+    for position, entry in enumerate(entries):
+        entry.position = position
+
+
 def _genre_item_type(library: Library | None) -> str:
     """Return the concrete Jellyfin genre type for a library context.
 
@@ -573,6 +617,69 @@ def _force_keep_alive_message() -> dict[str, Any]:
         "MessageType": "ForceKeepAlive",
         "Data": 60,
     }
+
+
+async def _query_playlists(
+    session: AsyncSession,
+    user: User,
+    server_id: str,
+    *,
+    search_term: str | None = None,
+    media_types: str | None = None,
+    start_index: int = 0,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Return a Jellyfin item query result for the user's playlists.
+
+    Wholphin's "add to playlist" picker asks ``/Items?IncludeItemTypes=Playlist``;
+    Hearth stores playlists in a separate table from ``MediaItem``, so they need
+    their own query path.
+    """
+    stmt = select(Playlist).where(Playlist.user_id == user.id)
+    term = (search_term or "").strip()
+    if term:
+        stmt = stmt.where(Playlist.name.ilike(f"%{term}%"))
+    playlists = list(await session.scalars(stmt.order_by(Playlist.updated_at.desc())))
+
+    wanted_types = {
+        part.strip().lower() for part in (media_types or "").split(",") if part.strip()
+    }
+
+    entries: list[dict[str, Any]] = []
+    for playlist in playlists:
+        item_types = {pi.item.type for pi in playlist.items if pi.item is not None}
+        if item_types and item_types <= {"track"}:
+            media_type = "Audio"
+        elif item_types:
+            media_type = "Video"
+        else:
+            media_type = "Unknown"
+        if wanted_types and media_type.lower() not in wanted_types:
+            continue
+        entries.append(
+            {
+                "Name": playlist.name,
+                "ServerId": server_id,
+                "Id": playlist.id,
+                "Etag": playlist.id,
+                "Type": "Playlist",
+                "MediaType": media_type,
+                "IsFolder": True,
+                "Overview": playlist.description,
+                "ChildCount": len(playlist.items),
+                "ImageTags": {},
+                "BackdropImageTags": [],
+                "UserData": user_data_dto(playlist.id, None),
+                "CanDelete": False,
+                "CanDownload": False,
+                "LocationType": "FileSystem",
+            }
+        )
+
+    total = len(entries)
+    page_limit = max(1, min(limit, 500))
+    page = entries[start_index : start_index + page_limit]
+    return {"Items": page, "TotalRecordCount": total, "StartIndex": start_index}
 
 
 def create_jellyfin_router() -> APIRouter:
@@ -882,6 +989,20 @@ def create_jellyfin_router() -> APIRouter:
     ) -> dict[str, Any]:
         if is_missing is True:
             return {"Items": [], "TotalRecordCount": 0, "StartIndex": start_index}
+
+        requested_names = {
+            part.strip().lower() for part in (include_item_types or "").split(",") if part.strip()
+        }
+        if requested_names and requested_names <= {"playlist"}:
+            return await _query_playlists(
+                session,
+                user,
+                server_id_for_keys(keys),
+                search_term=search_term,
+                media_types=media_types,
+                start_index=start_index,
+                limit=limit,
+            )
 
         cfg = _get_config(request)
         server_id = server_id_for_keys(keys)
@@ -2763,6 +2884,110 @@ def create_jellyfin_router() -> APIRouter:
             for c in collections
         ]
 
+    # ------------------------------------------------------------------
+    # Client compatibility shims
+    #
+    # Wholphin (via the Jellyfin SDK) calls these endpoints. Unmatched paths
+    # fall through to Hearth's single-page app and return 200 text/html, which
+    # fails the SDK's JSON deserializer; answer them with valid empty payloads
+    # (or 404 for media the plugin does not provide).
+    # ------------------------------------------------------------------
+
+    @router.get("/Items/{item_id}/Intros")
+    async def get_item_intros(item_id: str, _user: JellyfinUser) -> dict[str, Any]:
+        return _empty_item_result()
+
+    @router.get("/Items/{item_id}/InstantMix")
+    async def get_item_instant_mix(item_id: str, _user: JellyfinUser) -> dict[str, Any]:
+        return _empty_item_result()
+
+    @router.get("/Items/{item_id}/ThemeSongs")
+    async def get_item_theme_songs(item_id: str, _user: JellyfinUser) -> dict[str, Any]:
+        # ThemeMediaResult requires a non-null OwnerId UUID.
+        try:
+            owner_id = str(uuid.UUID(item_id))
+        except ValueError:
+            owner_id = str(uuid.uuid4())
+        return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0, "OwnerId": owner_id}
+
+    @router.get("/Videos/{item_id}/AdditionalParts")
+    async def get_video_additional_parts(item_id: str, _user: JellyfinUser) -> dict[str, Any]:
+        return _empty_item_result()
+
+    @router.get("/Items/{item_id}/RemoteSearch/Subtitles/{language}")
+    async def search_remote_subtitles(
+        item_id: str, language: str, _user: JellyfinUser
+    ) -> list[Any]:
+        return []
+
+    @router.post("/Items/{item_id}/RemoteSearch/Subtitles/{subtitle_id}")
+    async def download_remote_subtitle(
+        item_id: str, subtitle_id: str, _user: JellyfinUser
+    ) -> Response:
+        raise NotFoundError("Remote subtitle provider not available", code="not_found")
+
+    @router.get("/Localization/Cultures")
+    async def get_localization_cultures() -> list[Any]:
+        return []
+
+    @router.get("/Localization/ParentalRatings")
+    async def get_localization_parental_ratings() -> list[Any]:
+        return []
+
+    @router.get("/Studios")
+    async def get_studios(
+        user: JellyfinUser, keys: KeysDep, session: SessionDep
+    ) -> dict[str, Any]:
+        lib_ids = await _accessible_library_ids(session, user)
+        if not lib_ids:
+            return _empty_item_result()
+        networks = [
+            name
+            for name in await session.scalars(
+                select(Series.network)
+                .join(MediaItem, MediaItem.id == Series.item_id)
+                .where(
+                    MediaItem.library_id.in_(lib_ids),
+                    Series.network.is_not(None),
+                    Series.network != "",
+                )
+                .distinct()
+                .order_by(Series.network.asc())
+            )
+            if name
+        ]
+        server_id = server_id_for_keys(keys)
+        items = [
+            {
+                "Name": network,
+                "Id": studio_id(network),
+                "ServerId": server_id,
+                "Type": "Studio",
+                "IsFolder": False,
+            }
+            for network in networks
+        ]
+        return {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
+
+    @router.get("/UserImage")
+    async def get_user_image(_user: JellyfinUser) -> Response:
+        # Hearth has no user avatars; 404 makes clients show their placeholder.
+        raise NotFoundError("User image not available", code="not_found")
+
+    @router.get("/Audio/{item_id}/Lyrics")
+    async def get_audio_lyrics(item_id: str, _user: JellyfinUser) -> Response:
+        raise NotFoundError("Lyrics not available", code="not_found")
+
+    @router.post("/ClientLog/Document")
+    async def post_client_log(request: Request, _user: JellyfinUser) -> dict[str, str]:
+        # Accept client crash reports/logs; the body is intentionally discarded.
+        await request.body()
+        return {"FileName": "hearth-client-log.txt"}
+
+    # ------------------------------------------------------------------
+    # Playlists
+    # ------------------------------------------------------------------
+
     @router.get("/Playlists/{playlist_id}")
     async def get_playlist(
         playlist_id: str,
@@ -2835,6 +3060,147 @@ def create_jellyfin_router() -> APIRouter:
             for it in page
         ]
         return {"Items": dtos, "TotalRecordCount": len(permitted), "StartIndex": start}
+
+    @router.get("/Playlists/{playlist_id}/Users/{user_id}")
+    async def get_playlist_user(
+        playlist_id: str,
+        user_id: str,
+        user: JellyfinUser,
+        session: SessionDep,
+    ) -> dict[str, Any]:
+        target_id = _resolve_target_user_id(user_id, user)
+        playlist = await session.get(Playlist, playlist_id)
+        if playlist is None or (playlist.user_id != target_id and user.role != "admin"):
+            raise NotFoundError("Playlist not found", code="playlist_not_found")
+        return {"UserId": target_id, "CanEdit": True}
+
+    @router.post("/Playlists")
+    async def create_playlist(
+        user: JellyfinUser,
+        session: SessionDep,
+        body: Annotated[dict[str, Any] | None, Body()] = None,
+    ) -> dict[str, Any]:
+        data = body or {}
+        name = str(data.get("Name") or "").strip()
+        if not name:
+            raise ValidationError("Playlist name cannot be empty", code="empty_playlist_name")
+        item_ids = [str(item) for item in (data.get("Ids") or []) if str(item).strip()]
+        if item_ids:
+            existing = set(
+                await session.scalars(select(MediaItem.id).where(MediaItem.id.in_(set(item_ids))))
+            )
+            if any(item_id not in existing for item_id in item_ids):
+                raise NotFoundError("Media item not found", code="item_not_found")
+        now = utcnow()
+        playlist = Playlist(
+            user_id=user.id,
+            name=name,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(playlist)
+        await session.flush()
+        for position, item_id in enumerate(item_ids):
+            session.add(
+                PlaylistItem(playlist_id=playlist.id, item_id=item_id, position=position)
+            )
+        await session.commit()
+        return {"Id": playlist.id}
+
+    @router.post("/Playlists/{playlist_id}/Items", status_code=status.HTTP_204_NO_CONTENT)
+    async def add_playlist_items(
+        playlist_id: str,
+        user: JellyfinUser,
+        session: SessionDep,
+        ids: Annotated[list[str] | None, Query()] = None,
+    ) -> Response:
+        playlist = await _load_editable_playlist(session, playlist_id, user)
+        item_ids = _split_query_ids(ids)
+        if not item_ids:
+            raise ValidationError("No item IDs provided", code="no_item_ids")
+        existing = set(
+            await session.scalars(select(MediaItem.id).where(MediaItem.id.in_(set(item_ids))))
+        )
+        if any(item_id not in existing for item_id in item_ids):
+            raise NotFoundError("Media item not found", code="item_not_found")
+        max_position = await session.scalar(
+            select(func.max(PlaylistItem.position)).where(
+                PlaylistItem.playlist_id == playlist.id
+            )
+        )
+        next_position = (max_position if max_position is not None else -1) + 1
+        for item_id in item_ids:
+            session.add(
+                PlaylistItem(playlist_id=playlist.id, item_id=item_id, position=next_position)
+            )
+            next_position += 1
+        playlist.updated_at = utcnow()
+        await session.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @router.delete("/Playlists/{playlist_id}/Items", status_code=status.HTTP_204_NO_CONTENT)
+    async def remove_playlist_items(
+        playlist_id: str,
+        user: JellyfinUser,
+        session: SessionDep,
+        entryIds: Annotated[list[str] | None, Query()] = None,
+    ) -> Response:
+        playlist = await _load_editable_playlist(session, playlist_id, user)
+        entry_ids = _split_query_ids(entryIds)
+        if entry_ids:
+            # Wholphin passes media item IDs; Jellyfin clients may pass entry IDs.
+            entries = list(
+                await session.scalars(
+                    select(PlaylistItem).where(
+                        PlaylistItem.playlist_id == playlist.id,
+                        (PlaylistItem.id.in_(entry_ids))
+                        | (PlaylistItem.item_id.in_(entry_ids)),
+                    )
+                )
+            )
+            for entry in entries:
+                await session.delete(entry)
+            await session.flush()
+        await _compact_playlist_positions(session, playlist.id)
+        playlist.updated_at = utcnow()
+        await session.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @router.post(
+        "/Playlists/{playlist_id}/Items/{item_id}/Move/{new_index}",
+        status_code=status.HTTP_204_NO_CONTENT,
+    )
+    async def move_playlist_item(
+        playlist_id: str,
+        item_id: str,
+        new_index: int,
+        user: JellyfinUser,
+        session: SessionDep,
+    ) -> Response:
+        playlist = await _load_editable_playlist(session, playlist_id, user)
+        entries = list(
+            await session.scalars(
+                select(PlaylistItem)
+                .where(PlaylistItem.playlist_id == playlist.id)
+                .order_by(PlaylistItem.position.asc())
+            )
+        )
+        target = next(
+            (entry for entry in entries if entry.id == item_id or entry.item_id == item_id),
+            None,
+        )
+        if target is None:
+            raise NotFoundError("Playlist item not found", code="item_not_found")
+        entries.remove(target)
+        entries.insert(max(0, min(new_index, len(entries))), target)
+        for index, entry in enumerate(entries):
+            entry.position = -(index + 1)
+        await session.flush()
+        for position, entry in enumerate(entries):
+            entry.position = position
+        playlist.updated_at = utcnow()
+        await session.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     @router.get("/Persons")
     async def list_persons(

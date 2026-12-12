@@ -1397,3 +1397,135 @@ async def test_jellyfin_wholphin_companion_endpoints(
 
     # Authenticated routes still reject anonymous callers.
     assert (await api_client.get("/wholphin/homesettings")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_wholphin_compat_endpoints_and_playlists(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Endpoints Wholphin calls that must not fall through to Hearth's HTML SPA,
+    plus the playlist create/add/move/remove flow."""
+    await _setup_admin(api_client)
+    movie_lib_id, _ = await _create_library(db_settings, db_sessionmaker, "playlistmovies", "movie")
+    tv_lib_id, _ = await _create_library(db_settings, db_sessionmaker, "playlisttv", "tv")
+
+    movie_a, movie_b, series_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    async with db_sessionmaker() as session:
+        session.add_all(
+            [
+                MediaItem(
+                    id=movie_a,
+                    library_id=movie_lib_id,
+                    type="movie",
+                    title="Alpha",
+                    sort_title="alpha",
+                    movie=Movie(item_id=movie_a),
+                ),
+                MediaItem(
+                    id=movie_b,
+                    library_id=movie_lib_id,
+                    type="movie",
+                    title="Beta",
+                    sort_title="beta",
+                    movie=Movie(item_id=movie_b),
+                ),
+                MediaItem(
+                    id=series_id,
+                    library_id=tv_lib_id,
+                    type="series",
+                    title="Gamma Show",
+                    sort_title="gamma show",
+                    series=Series(item_id=series_id, network="Test Network"),
+                ),
+            ]
+        )
+        await session.commit()
+
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    headers = {"X-Emby-Token": login.json()["AccessToken"]}
+    user_id = login.json()["User"]["Id"]
+
+    # Empty-result shims must be JSON, never the SPA's text/html.
+    for path in (
+        f"/Items/{movie_a}/Intros",
+        f"/Items/{movie_a}/InstantMix",
+        f"/Videos/{movie_a}/AdditionalParts",
+    ):
+        res = await api_client.get(path, headers=headers)
+        assert res.status_code == 200, res.text
+        assert res.headers["content-type"].startswith("application/json")
+        assert res.json() == {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
+
+    theme = await api_client.get(f"/Items/{movie_a}/ThemeSongs", headers=headers)
+    assert theme.status_code == 200
+    assert theme.json()["OwnerId"] == movie_a
+
+    assert (await api_client.get("/Localization/Cultures", headers=headers)).json() == []
+    assert (await api_client.get("/Localization/ParentalRatings", headers=headers)).json() == []
+
+    studios = await api_client.get("/Studios", headers=headers)
+    assert studios.status_code == 200
+    assert any(studio["Name"] == "Test Network" for studio in studios.json()["Items"])
+
+    assert (await api_client.get("/UserImage", headers=headers)).status_code == 404
+    assert (await api_client.get(f"/Audio/{movie_a}/Lyrics", headers=headers)).status_code == 404
+    assert (
+        await api_client.get(f"/Items/{movie_a}/RemoteSearch/Subtitles/eng", headers=headers)
+    ).json() == []
+    assert (
+        await api_client.post(f"/Items/{movie_a}/RemoteSearch/Subtitles/abc", headers=headers)
+    ).status_code == 404
+
+    log_res = await api_client.post("/ClientLog/Document", headers=headers, json="log text")
+    assert log_res.status_code == 200
+    assert log_res.json()["FileName"]
+
+    # The playlist picker queries /Items?IncludeItemTypes=Playlist.
+    created = await api_client.post(
+        "/Playlists", headers=headers, json={"Name": "My List", "Ids": [movie_a]}
+    )
+    assert created.status_code == 200, created.text
+    playlist_id = created.json()["Id"]
+
+    listing = await api_client.get(
+        "/Items", headers=headers, params={"IncludeItemTypes": "Playlist"}
+    )
+    assert listing.status_code == 200
+    entry = next(item for item in listing.json()["Items"] if item["Id"] == playlist_id)
+    assert entry["Type"] == "Playlist"
+    assert entry["MediaType"] == "Video"
+    assert entry["ChildCount"] == 1
+
+    permission = await api_client.get(
+        f"/Playlists/{playlist_id}/Users/{user_id}", headers=headers
+    )
+    assert permission.status_code == 200
+    assert permission.json() == {"UserId": user_id, "CanEdit": True}
+
+    added = await api_client.post(
+        f"/Playlists/{playlist_id}/Items", headers=headers, params={"ids": movie_b}
+    )
+    assert added.status_code == 204
+
+    items = await api_client.get(f"/Playlists/{playlist_id}/Items", headers=headers)
+    assert [item["Id"] for item in items.json()["Items"]] == [movie_a, movie_b]
+
+    moved = await api_client.post(
+        f"/Playlists/{playlist_id}/Items/{movie_a}/Move/1", headers=headers
+    )
+    assert moved.status_code == 204
+    items = await api_client.get(f"/Playlists/{playlist_id}/Items", headers=headers)
+    assert [item["Id"] for item in items.json()["Items"]] == [movie_b, movie_a]
+
+    removed = await api_client.delete(
+        f"/Playlists/{playlist_id}/Items", headers=headers, params={"entryIds": movie_b}
+    )
+    assert removed.status_code == 204
+    items = await api_client.get(f"/Playlists/{playlist_id}/Items", headers=headers)
+    assert [item["Id"] for item in items.json()["Items"]] == [movie_a]

@@ -63,6 +63,8 @@ take effect without reloading the plugin.
 | `/Users/AuthenticateByName`, `/Sessions/Logout`, `/Users/{id}` | Authentication and accounts |
 | `/DisplayPreferences/{id}` | Per-user display preferences (served as Jellyfin defaults) |
 | `/wholphin/public`, `/wholphin/homesettings`, `/wholphin/seerrsettings` | Wholphin companion-plugin API (no server-side home layout or Seerr) |
+| `/Playlists`, `/Playlists/{id}/Items`, `/Playlists/{id}/Users/{id}` | Playlist listing and create/add/remove/move |
+| `/Localization/*`, `/Studios`, `/UserImage`, `/ClientLog/Document`, `/Items/{id}/Intros`, `/Items/{id}/ThemeSongs`, `/Items/{id}/InstantMix`, `/Videos/{id}/AdditionalParts` | Client compatibility shims (empty results or 404) |
 | `/UserViews`, `/Items`, `/Items/Latest`, `/Items/Resume` | Library browsing and search |
 | `/Shows/*`, `/Movies/*`, `/Artists`, `/Genres`, `/Search/Hints` | Type-specific browsing |
 | `/Items/{id}/Images/*` | Artwork |
