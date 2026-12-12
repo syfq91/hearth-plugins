@@ -322,9 +322,18 @@ def _item_load_options() -> list[Any]:
     return [
         selectinload(MediaItem.movie),
         selectinload(MediaItem.series),
-        selectinload(MediaItem.season).selectinload(Season.series).selectinload(Series.item),
-        selectinload(MediaItem.episode).selectinload(Episode.series).selectinload(Series.item),
-        selectinload(MediaItem.episode).selectinload(Episode.season).selectinload(Season.item),
+        selectinload(MediaItem.season)
+        .selectinload(Season.series)
+        .selectinload(Series.item)
+        .selectinload(MediaItem.images),
+        selectinload(MediaItem.episode)
+        .selectinload(Episode.series)
+        .selectinload(Series.item)
+        .selectinload(MediaItem.images),
+        selectinload(MediaItem.episode)
+        .selectinload(Episode.season)
+        .selectinload(Season.item)
+        .selectinload(MediaItem.images),
         selectinload(MediaItem.episode).selectinload(Episode.file),
         selectinload(MediaItem.artist),
         selectinload(MediaItem.album).selectinload(Album.artist).selectinload(Artist.item),
@@ -437,6 +446,21 @@ def _resolve_target_user_id(requested_user_id: str, current_user: User) -> str:
 def _empty_item_result(start_index: int = 0) -> dict[str, Any]:
     """Return an empty Jellyfin ``BaseItemDtoQueryResult``."""
     return {"Items": [], "TotalRecordCount": 0, "StartIndex": start_index}
+
+
+async def _child_count(session: AsyncSession, item: MediaItem) -> int | None:
+    """Return the number of direct children for folder items (Jellyfin ChildCount)."""
+    if item.type == "series":
+        stmt = select(func.count()).select_from(Season).where(Season.series_id == item.id)
+    elif item.type == "season":
+        stmt = select(func.count()).select_from(Episode).where(Episode.season_id == item.id)
+    elif item.type == "album":
+        stmt = select(func.count()).select_from(Track).where(Track.album_id == item.id)
+    elif item.type == "artist":
+        stmt = select(func.count()).select_from(Album).where(Album.artist_id == item.id)
+    else:
+        return None
+    return int(await session.scalar(stmt) or 0)
 
 
 def _split_query_ids(values: list[str] | None) -> list[str]:
@@ -1693,6 +1717,7 @@ def create_jellyfin_router() -> APIRouter:
             include_media_sources=True,
             token=header.token,
             allow_transcoding=cfg.allow_transcoding,
+            child_count=await _child_count(session, item),
         )
 
     @router.get("/Items/{item_id}/SpecialFeatures")
@@ -2037,13 +2062,23 @@ def create_jellyfin_router() -> APIRouter:
         if kind is None:
             raise NotFoundError("Image not found", code="image_not_found")
 
-        images = list(
-            await session.scalars(
-                select(ImageModel)
-                .where(ImageModel.item_id == item.id, ImageModel.kind == kind)
-                .order_by(ImageModel.is_primary.desc(), ImageModel.created_at.asc())
+        # Episode cards ask for a Thumb that Hearth usually does not have; fall
+        # back to the item's backdrop/poster rather than returning no image.
+        fallback_kinds = {
+            "thumb": ("thumb", "backdrop", "poster"),
+            "backdrop": ("backdrop", "poster"),
+        }.get(kind, (kind,))
+        images: list[ImageModel] = []
+        for candidate in fallback_kinds:
+            images = list(
+                await session.scalars(
+                    select(ImageModel)
+                    .where(ImageModel.item_id == item.id, ImageModel.kind == candidate)
+                    .order_by(ImageModel.is_primary.desc(), ImageModel.created_at.asc())
+                )
             )
-        )
+            if images:
+                break
         if not images or image_index < 0 or image_index >= len(images):
             raise NotFoundError("Image not found", code="image_not_found")
 

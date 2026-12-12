@@ -1569,3 +1569,109 @@ async def test_jellyfin_androidtv_compat_endpoints(
     assert stopped.status_code == 204
 
     assert (await api_client.get("/Branding/Splashscreen")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_series_child_count_and_episode_images(
+    api_client: httpx.AsyncClient,
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Android TV shows a series' ChildCount as its season count and renders
+    episode cards from series/parent image tags."""
+    await _setup_admin(api_client)
+    tv_lib_id, _ = await _create_library(db_settings, db_sessionmaker, "seriesimg", "tv")
+
+    poster_path = db_settings.images_dir / "series-poster.png"
+    backdrop_path = db_settings.images_dir / "series-backdrop.png"
+    poster_path.parent.mkdir(parents=True, exist_ok=True)
+    PilImage.new("RGB", (64, 96), color=(30, 60, 90)).save(poster_path)
+    PilImage.new("RGB", (160, 90), color=(90, 60, 30)).save(backdrop_path)
+
+    series_id, season_id, episode_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    async with db_sessionmaker() as session:
+        session.add_all(
+            [
+                MediaItem(
+                    id=series_id,
+                    library_id=tv_lib_id,
+                    type="series",
+                    title="Series X",
+                    sort_title="series x",
+                    series=Series(item_id=series_id),
+                    images=[
+                        ImageModel(
+                            id=uuid.uuid4().hex,
+                            item_id=series_id,
+                            kind="poster",
+                            local_path=str(poster_path),
+                            width=64,
+                            height=96,
+                            is_primary=True,
+                        ),
+                        ImageModel(
+                            id=uuid.uuid4().hex,
+                            item_id=series_id,
+                            kind="backdrop",
+                            local_path=str(backdrop_path),
+                            width=160,
+                            height=90,
+                            is_primary=True,
+                        ),
+                    ],
+                ),
+                MediaItem(
+                    id=season_id,
+                    library_id=tv_lib_id,
+                    type="season",
+                    title="Season 1",
+                    sort_title="season 1",
+                    season=Season(item_id=season_id, series_id=series_id, season_number=1),
+                ),
+                MediaItem(
+                    id=episode_id,
+                    library_id=tv_lib_id,
+                    type="episode",
+                    title="Ep1",
+                    sort_title="ep1",
+                    episode=Episode(
+                        item_id=episode_id,
+                        series_id=series_id,
+                        season_id=season_id,
+                        season_number=1,
+                        episode_number=1,
+                    ),
+                ),
+            ]
+        )
+        await session.commit()
+
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    headers = {"X-Emby-Token": login.json()["AccessToken"]}
+
+    series = (await api_client.get(f"/Items/{series_id}", headers=headers)).json()
+    assert series["ChildCount"] == 1
+    assert series["ImageTags"]["Primary"]
+    assert series["BackdropImageTags"]
+
+    episode = (await api_client.get(f"/Items/{episode_id}", headers=headers)).json()
+    assert episode["SeriesPrimaryImageTag"] == series["ImageTags"]["Primary"]
+    assert episode["ParentBackdropImageTags"] == series["BackdropImageTags"]
+    # No season thumb exists, so the episode falls back to the series backdrop.
+    assert episode["ParentThumbImageTag"] == series["BackdropImageTags"][0]
+
+    next_up = await api_client.get(
+        "/Shows/NextUp", headers=headers, params={"seriesId": series_id}
+    )
+    assert next_up.status_code == 200
+    ep_item = next_up.json()["Items"][0]
+    assert ep_item["SeriesPrimaryImageTag"] == series["ImageTags"]["Primary"]
+
+    # A Thumb request falls back to the backdrop image.
+    thumb = await api_client.get(f"/Items/{series_id}/Images/Thumb", headers=headers)
+    assert thumb.status_code == 200
+    assert thumb.headers["content-type"].startswith("image/")

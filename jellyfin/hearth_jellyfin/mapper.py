@@ -720,8 +720,19 @@ def media_item_to_dto(
         dto["IndexNumber"] = item.season.season_number
         dto["SeriesId"] = item.season.series_id
         dto["ParentId"] = item.season.series_id
-        if item.season.series and item.season.series.item:
-            dto["SeriesName"] = item.season.series.item.title
+        series_item = (
+            item.season.series.item
+            if item.season.series is not None and item.season.series.item is not None
+            else None
+        )
+        if series_item is not None:
+            dto["SeriesName"] = series_item.title
+            series_tags, series_backdrops = _image_tags_for_item(list(series_item.images))
+            if series_tags.get("Primary"):
+                dto["SeriesPrimaryImageTag"] = series_tags["Primary"]
+            if series_backdrops:
+                dto["ParentBackdropItemId"] = series_item.id
+                dto["ParentBackdropImageTags"] = series_backdrops
         if item.season.air_date:
             dto["PremiereDate"] = format_jf_premiere_date(item.season.air_date)
 
@@ -731,10 +742,35 @@ def media_item_to_dto(
         dto["SeriesId"] = item.episode.series_id
         dto["SeasonId"] = item.episode.season_id
         dto["ParentId"] = item.episode.season_id or item.episode.series_id
-        if item.episode.series and item.episode.series.item:
-            dto["SeriesName"] = item.episode.series.item.title
+        series_tags: dict[str, str] = {}
+        series_backdrops: list[str] = []
+        series_item = (
+            item.episode.series.item
+            if item.episode.series is not None and item.episode.series.item is not None
+            else None
+        )
+        if series_item is not None:
+            dto["SeriesName"] = series_item.title
+            series_tags, series_backdrops = _image_tags_for_item(list(series_item.images))
+            if series_tags.get("Primary"):
+                dto["SeriesPrimaryImageTag"] = series_tags["Primary"]
+            if series_backdrops:
+                dto["ParentBackdropItemId"] = series_item.id
+                dto["ParentBackdropImageTags"] = series_backdrops
         if item.episode.season and item.episode.season.item:
-            dto["SeasonName"] = item.episode.season.item.title
+            season_item = item.episode.season.item
+            dto["SeasonName"] = season_item.title
+            season_tags, _ = _image_tags_for_item(list(season_item.images))
+            thumb_tag = season_tags.get("Thumb") or series_tags.get("Thumb")
+            # Clients render episode cards from a parent thumb. Hearth rarely has
+            # one, so fall back to the series backdrop (served for Thumb
+            # requests); otherwise the card is blank.
+            if thumb_tag:
+                dto["ParentThumbItemId"] = season_item.id
+                dto["ParentThumbImageTag"] = thumb_tag
+            elif series_item is not None and series_backdrops:
+                dto["ParentThumbItemId"] = series_item.id
+                dto["ParentThumbImageTag"] = series_backdrops[0]
         if item.episode.air_date:
             dto["PremiereDate"] = format_jf_premiere_date(item.episode.air_date)
 
