@@ -2466,18 +2466,34 @@ def create_jellyfin_router() -> APIRouter:
             file_extension=Path(media_file.path).suffix,
         )
         manager = get_session_manager(settings)
-        transcode_session = await manager.create_session(
-            user_id=user.id,
-            item_id=item.id,
-            file_id=media_file.id,
-            input_path=Path(media_file.path),
-            plan=plan,
-            start_offset=start_seconds,
-            duration_seconds=media_file.duration_seconds or probe_res.duration_seconds or 0.0,
-            source_video=probe_res.primary_video,
-            source_audio=probe_res.audio_streams[0] if probe_res.audio_streams else None,
-            font_attachments=probe_res.font_attachments,
-        )
+        # Reuse an existing session for the same playback when the client
+        # re-requests master.m3u8 (some clients retry after a transient error).
+        # Creating a new session each time exhausts the concurrency limit and
+        # the server starts answering 503.
+        transcode_session = None
+        for existing in list(manager.sessions.values()):
+            if (
+                not existing.is_stopped
+                and existing.user_id == user.id
+                and existing.item_id == item.id
+                and existing.file_id == media_file.id
+                and abs((existing.start_offset or 0.0) - start_seconds) < 1.0
+            ):
+                transcode_session = existing
+                break
+        if transcode_session is None:
+            transcode_session = await manager.create_session(
+                user_id=user.id,
+                item_id=item.id,
+                file_id=media_file.id,
+                input_path=Path(media_file.path),
+                plan=plan,
+                start_offset=start_seconds,
+                duration_seconds=media_file.duration_seconds or probe_res.duration_seconds or 0.0,
+                source_video=probe_res.primary_video,
+                source_audio=probe_res.audio_streams[0] if probe_res.audio_streams else None,
+                font_attachments=probe_res.font_attachments,
+            )
         media_token, _ = create_media_token(
             user_id=user.id,
             token_version=user.token_version,
