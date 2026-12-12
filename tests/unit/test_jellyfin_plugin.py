@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,7 +30,7 @@ from hearth_jellyfin.mapper import (
     seconds_to_ticks,
     ticks_to_ms,
 )
-from hearth_jellyfin.router import _universal_needs_transcode
+from hearth_jellyfin.router import _force_keep_alive_message, _universal_needs_transcode
 
 
 def _make_request(headers: dict[str, str], query_string: str = "") -> Request:
@@ -440,3 +441,12 @@ def test_display_preferences_dto_has_required_fields() -> None:
         "SortOrder",
         "ShowSidebar",
     }.issubset(dto)
+
+
+def test_force_keep_alive_message_includes_message_id() -> None:
+    message = _force_keep_alive_message()
+    assert message["MessageType"] == "ForceKeepAlive"
+    assert message["Data"] == 60
+    # The Jellyfin SDK deserializer requires MessageId (a UUID); without it
+    # clients throw on the frame and crash.
+    uuid.UUID(message["MessageId"])

@@ -561,6 +561,20 @@ async def _serve_media_file(
     )
 
 
+def _force_keep_alive_message() -> dict[str, Any]:
+    """Build a Jellyfin ``ForceKeepAlive`` websocket message.
+
+    The SDK's ``ForceKeepAliveMessage`` requires both ``Data`` and a ``MessageId``
+    UUID; omitting ``MessageId`` makes clients throw while deserializing the
+    frame, which crashes them.
+    """
+    return {
+        "MessageId": str(uuid.uuid4()),
+        "MessageType": "ForceKeepAlive",
+        "Data": 60,
+    }
+
+
 def create_jellyfin_router() -> APIRouter:
     """Construct the Jellyfin-compatible APIRouter."""
     router = APIRouter(tags=["jellyfin"])
@@ -2173,7 +2187,7 @@ def create_jellyfin_router() -> APIRouter:
                 return
         await websocket.accept()
         try:
-            await websocket.send_json({"MessageType": "ForceKeepAlive", "Data": 60})
+            await websocket.send_json(_force_keep_alive_message())
             while True:
                 await websocket.receive_text()
         except WebSocketDisconnect:
