@@ -1529,3 +1529,43 @@ async def test_jellyfin_wholphin_compat_endpoints_and_playlists(
     assert removed.status_code == 204
     items = await api_client.get(f"/Playlists/{playlist_id}/Items", headers=headers)
     assert [item["Id"] for item in items.json()["Items"]] == [movie_a]
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_androidtv_compat_endpoints(
+    api_client: httpx.AsyncClient,
+) -> None:
+    """Jellyfin Android TV calls these; they must answer without falling back to
+    Hearth's SPA (a 200 text/html response crashes the client's deserializer)."""
+    # Quick Connect is anonymous and must fail with a status the SDK maps to
+    # ApiClientException so the app falls back to password login.
+    for method, path in (
+        ("POST", "/QuickConnect/Initiate"),
+        ("GET", "/QuickConnect/Connect?secret=x"),
+        ("POST", "/QuickConnect/Authorize?code=123"),
+        ("POST", "/Users/AuthenticateWithQuickConnect"),
+    ):
+        res = await api_client.request(method, path)
+        assert res.status_code in (401, 404), f"{method} {path} -> {res.status_code}"
+        assert res.headers["content-type"].startswith("application/json")
+
+    await _setup_admin(api_client)
+    login = await api_client.post(
+        "/Users/AuthenticateByName",
+        json={"Username": ADMIN["username"], "Pw": ADMIN["password"]},
+    )
+    assert login.status_code == 200
+    headers = {"X-Emby-Token": login.json()["AccessToken"]}
+
+    upcoming = await api_client.get("/Shows/Upcoming", headers=headers)
+    assert upcoming.status_code == 200
+    assert upcoming.json() == {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
+
+    stopped = await api_client.delete(
+        "/Videos/ActiveEncodings",
+        headers=headers,
+        params={"deviceId": "d1", "playSessionId": "s1"},
+    )
+    assert stopped.status_code == 204
+
+    assert (await api_client.get("/Branding/Splashscreen")).status_code == 404

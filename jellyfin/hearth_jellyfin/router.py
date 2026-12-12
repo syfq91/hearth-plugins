@@ -750,6 +750,27 @@ def create_jellyfin_router() -> APIRouter:
     async def quick_connect_enabled() -> bool:
         return False
 
+    @router.post("/QuickConnect/Initiate")
+    async def quick_connect_initiate() -> Response:
+        # Quick Connect is unsupported. Android TV calls this without checking
+        # /QuickConnect/Enabled first and only falls back to password login on
+        # an ApiClientException, so a 404 (not the SPA's 200 HTML) is required.
+        raise NotFoundError("Quick Connect is not available", code="not_found")
+
+    @router.get("/QuickConnect/Connect")
+    async def quick_connect_state(secret: str | None = None) -> Response:
+        raise NotFoundError("Quick Connect is not available", code="not_found")
+
+    @router.post("/QuickConnect/Authorize")
+    async def quick_connect_authorize(
+        code: str | None = None, userId: str | None = None
+    ) -> Response:
+        raise NotFoundError("Quick Connect is not available", code="not_found")
+
+    @router.post("/Users/AuthenticateWithQuickConnect")
+    async def authenticate_with_quick_connect() -> Response:
+        raise UnauthorizedError("Quick Connect is not available", code="not_found")
+
     # ------------------------------------------------------------------
     # Users & Authentication
     # ------------------------------------------------------------------
@@ -2983,6 +3004,26 @@ def create_jellyfin_router() -> APIRouter:
         # Accept client crash reports/logs; the body is intentionally discarded.
         await request.body()
         return {"FileName": "hearth-client-log.txt"}
+
+    @router.get("/Shows/Upcoming")
+    async def get_upcoming_episodes(_user: JellyfinUser) -> dict[str, Any]:
+        return _empty_item_result()
+
+    @router.delete(
+        "/Videos/ActiveEncodings", status_code=status.HTTP_204_NO_CONTENT
+    )
+    async def stop_active_encodings(
+        _user: JellyfinUser,
+        deviceId: str | None = None,
+        playSessionId: str | None = None,
+    ) -> Response:
+        # Android TV cancels its transcode before switching streams; there is
+        # nothing to stop server-side, but it must answer so playback continues.
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @router.get("/Branding/Splashscreen")
+    async def get_branding_splashscreen() -> Response:
+        raise NotFoundError("Splashscreen not available", code="not_found")
 
     # ------------------------------------------------------------------
     # Playlists
