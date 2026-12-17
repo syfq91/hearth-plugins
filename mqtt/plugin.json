@@ -1,0 +1,126 @@
+{
+  "id": "org.hearth.plugins.mqtt",
+  "name": "MQTT & Home Assistant",
+  "version": "1.0.0",
+  "description": "Publish Hearth playback, library telemetry, and server events to MQTT with Home Assistant auto-discovery.",
+  "author": "Hearth Team",
+  "category": "Integrations",
+  "min_hearth_version": "1.0.0",
+  "entrypoint": "plugin:MqttPlugin",
+  "capabilities": [
+    "notification",
+    "api.router"
+  ],
+  "config_schema": {
+    "title": "MqttConfig",
+    "type": "object",
+    "properties": {
+      "broker_host": {
+        "title": "Broker Host",
+        "type": "string",
+        "description": "Hostname or IP address of the MQTT broker."
+      },
+      "broker_port": {
+        "title": "Broker Port",
+        "type": "integer",
+        "default": 1883,
+        "minimum": 1,
+        "maximum": 65535,
+        "description": "TCP port of the MQTT broker (typically 1883, or 8883 for TLS)."
+      },
+      "use_tls": {
+        "title": "Use TLS",
+        "type": "boolean",
+        "default": false,
+        "description": "Connect to the MQTT broker over TLS."
+      },
+      "tls_insecure": {
+        "title": "Skip TLS Verification",
+        "type": "boolean",
+        "default": false,
+        "description": "Disable TLS certificate verification (use only for self-signed local brokers)."
+      },
+      "username": {
+        "title": "Username",
+        "type": "string",
+        "default": "",
+        "description": "Optional MQTT broker username."
+      },
+      "password": {
+        "title": "Password",
+        "type": "string",
+        "secret": true,
+        "default": "",
+        "description": "Optional MQTT broker password."
+      },
+      "client_id": {
+        "title": "Client ID",
+        "type": "string",
+        "default": "hearth",
+        "description": "Base MQTT client identifier (a per-process suffix is appended)."
+      },
+      "base_topic": {
+        "title": "Base Topic",
+        "type": "string",
+        "default": "hearth",
+        "description": "Root MQTT topic prefix for Hearth state and event messages."
+      },
+      "retain_states": {
+        "title": "Retain State Messages",
+        "type": "boolean",
+        "default": true,
+        "description": "Publish state and library telemetry topics with the MQTT retain flag."
+      },
+      "qos": {
+        "title": "QoS Level",
+        "type": "integer",
+        "enum": [0, 1],
+        "default": 1,
+        "description": "MQTT Quality of Service level (0 or 1)."
+      },
+      "ha_discovery_enabled": {
+        "title": "Home Assistant Auto-Discovery",
+        "type": "boolean",
+        "default": true,
+        "description": "Publish Home Assistant MQTT discovery payloads."
+      },
+      "ha_discovery_prefix": {
+        "title": "HA Discovery Prefix",
+        "type": "string",
+        "default": "homeassistant",
+        "description": "Home Assistant MQTT discovery topic prefix."
+      },
+      "device_name": {
+        "title": "Device Name",
+        "type": "string",
+        "default": "Hearth",
+        "description": "Device name shown in Home Assistant."
+      },
+      "enable_commands": {
+        "title": "Enable HA Command Buttons",
+        "type": "boolean",
+        "default": true,
+        "description": "Expose Home Assistant button entities to trigger library scans over MQTT."
+      },
+      "progress_interval_seconds": {
+        "title": "Live Progress Interval (seconds)",
+        "type": "integer",
+        "default": 15,
+        "minimum": 0,
+        "maximum": 300,
+        "description": "Minimum interval between live playback.progress updates (0 disables live progress)."
+      },
+      "poll_interval_seconds": {
+        "title": "Telemetry Poll Interval (seconds)",
+        "type": "integer",
+        "default": 60,
+        "minimum": 10,
+        "maximum": 3600,
+        "description": "How often to poll library counts and scan status."
+      }
+    },
+    "required": [
+      "broker_host"
+    ]
+  }
+}

@@ -1,0 +1,329 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import time
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter
+
+from app import __version__ as HEARTH_VERSION
+from app.core.plugins.base import (
+    ApiAdapterPlugin,
+    NotificationPlugin,
+    PluginContext,
+    ServerEvent,
+)
+from app.core.plugins.manifest import PluginManifest
+from app.services.events import get_broadcaster
+from hearth_mqtt.config import MqttConfig, sanitize_object_id
+from hearth_mqtt.discovery import build_discovery_messages
+from hearth_mqtt.mqtt_client import AsyncMqttClient, MqttClientOptions
+from hearth_mqtt.router import create_mqtt_router
+from hearth_mqtt.state import SessionTracker, collect_library_snapshot, handle_command
+
+
+def _json_dumps(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, separators=(",", ":"), default=str)
+
+
+class MqttPlugin(
+    NotificationPlugin[MqttConfig],
+    ApiAdapterPlugin[MqttConfig],
+):
+    """Publishes Hearth events and telemetry to MQTT with Home Assistant auto-discovery."""
+
+    def __init__(self, context: PluginContext, manifest: PluginManifest) -> None:
+        super().__init__(context, manifest)
+        self.config: MqttConfig = MqttConfig()
+        self._client: AsyncMqttClient | None = None
+        self._router: APIRouter | None = None
+        self._node_id: str = "hearth"
+        self._sessions = SessionTracker()
+        self._last_scan: dict[str, Any] | None = None
+        self._last_published_at: str | None = None
+        self._poll_task: asyncio.Task[None] | None = None
+        self._broadcaster_task: asyncio.Task[None] | None = None
+        self._progress_sent_at: dict[str, float] = {}
+        self._initialized = False
+
+    def _load_or_create_node_id(self) -> str:
+        node_file = self.context.data_dir / "node_id"
+        with contextlib.suppress(OSError):
+            if node_file.is_file():
+                existing = node_file.read_text(encoding="utf-8").strip()
+                if existing:
+                    return sanitize_object_id(existing)
+        node_id = sanitize_object_id(f"hearth_{uuid.uuid4().hex[:8]}")
+        with contextlib.suppress(OSError):
+            self.context.data_dir.mkdir(parents=True, exist_ok=True)
+            node_file.write_text(node_id, encoding="utf-8")
+        return node_id
+
+    def apply_configuration(self, config_data: dict[str, Any]) -> None:
+        prev = self.config
+        self.config = MqttConfig(**config_data)
+        if not self._initialized:
+            return
+        if prev != self.config:
+            task = asyncio.create_task(self._restart_runtime(), name="mqtt-reconfigure")
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+    async def initialize(self) -> None:
+        self._node_id = self._load_or_create_node_id()
+        self._initialized = True
+        await self._start_runtime()
+
+    async def dispose(self) -> None:
+        self._initialized = False
+        await self._stop_runtime()
+
+    async def _restart_runtime(self) -> None:
+        await self._stop_runtime()
+        if self._initialized:
+            await self._start_runtime()
+
+    async def _start_runtime(self) -> None:
+        if not self.config.is_configured:
+            return
+        opts = MqttClientOptions(
+            host=self.config.broker_host,
+            port=self.config.broker_port,
+            client_id=self.config.process_client_id,
+            username=self.config.username,
+            password=self.config.password,
+            use_tls=self.config.use_tls,
+            tls_insecure=self.config.tls_insecure,
+            will_topic=self.config.availability_topic,
+            will_payload=b"offline",
+            will_retain=True,
+            will_qos=self.config.qos,
+        )
+        client = AsyncMqttClient(opts, logger=self.context.logger)
+        client.set_on_connect(self._handle_connect)
+        if self.config.ha_discovery_enabled:
+            client.add_subscription(
+                f"{self.config.ha_discovery_prefix}/status",
+                self._handle_ha_status,
+            )
+        if self.config.enable_commands:
+            client.add_subscription(
+                f"{self.config.base_topic}/command/#",
+                self._handle_command_message,
+            )
+        self._client = client
+        client.start()
+        self._poll_task = asyncio.create_task(self._poll_loop(), name="mqtt-telemetry-poll")
+        if self.config.progress_interval_seconds > 0:
+            self._broadcaster_task = asyncio.create_task(
+                self._broadcaster_loop(), name="mqtt-broadcaster"
+            )
+
+    async def _stop_runtime(self) -> None:
+        for task_attr in ("_poll_task", "_broadcaster_task"):
+            task = getattr(self, task_attr)
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+                setattr(self, task_attr, None)
+        if self._client is not None:
+            await self._client.stop(
+                offline_topic=self.config.availability_topic,
+                offline_payload=b"offline",
+            )
+            self._client = None
+
+    async def _handle_connect(self) -> None:
+        if self._client is None:
+            return
+        await self._client.publish(
+            self.config.availability_topic,
+            "online",
+            qos=self.config.qos,
+            retain=True,
+        )
+        await self.publish_discovery_and_state()
+
+    async def _handle_ha_status(self, _topic: str, payload: bytes) -> None:
+        if payload.decode("utf-8", errors="ignore").strip().lower() == "online":
+            await self.publish_discovery_and_state()
+
+    async def _handle_command_message(self, topic: str, _payload: bytes) -> None:
+        if not self.config.enable_commands:
+            return
+        queued = await handle_command(topic, self.config.base_topic, self.context.sessionmaker)
+        if queued > 0:
+            await self.publish_telemetry()
+
+    async def _publish_json(
+        self,
+        topic: str,
+        payload: dict[str, Any],
+        *,
+        retain: bool | None = None,
+    ) -> bool:
+        if self._client is None or not self._client.connected:
+            return False
+        use_retain = self.config.retain_states if retain is None else retain
+        await self._client.publish(
+            topic,
+            _json_dumps(payload),
+            qos=self.config.qos,
+            retain=use_retain,
+        )
+        self._last_published_at = datetime.now(UTC).isoformat()
+        return True
+
+    async def publish_discovery_and_state(self) -> int:
+        if self._client is None or not self._client.connected:
+            return 0
+        published = 0
+        lib_payload, is_scanning, libraries = await collect_library_snapshot(
+            self.context.sessionmaker
+        )
+        if self.config.ha_discovery_enabled:
+            for topic, cfg_payload in build_discovery_messages(
+                self.config,
+                self._node_id,
+                HEARTH_VERSION,
+                libraries=libraries,
+            ):
+                await self._client.publish(
+                    topic,
+                    _json_dumps(cfg_payload),
+                    qos=self.config.qos,
+                    retain=True,
+                )
+                published += 1
+        published += await self._publish_snapshot(lib_payload, is_scanning)
+        return published
+
+    async def publish_telemetry(self) -> int:
+        if self._client is None or not self._client.connected:
+            return 0
+        lib_payload, is_scanning, _ = await collect_library_snapshot(self.context.sessionmaker)
+        return await self._publish_snapshot(lib_payload, is_scanning)
+
+    async def _publish_snapshot(self, lib_payload: dict[str, Any], is_scanning: bool) -> int:
+        base = self.config.base_topic
+        now_playing = self._sessions.now_playing_payload()
+        state_payload = {
+            "active_streams": now_playing["active_streams"],
+            "state": "playing" if now_playing["active_streams"] > 0 else "idle",
+            "scanning": is_scanning,
+        }
+        published = 0
+        for subtopic, payload in (
+            ("state", state_payload),
+            ("now_playing", now_playing),
+            ("library", lib_payload),
+        ):
+            if await self._publish_json(f"{base}/{subtopic}", payload):
+                published += 1
+        if self._last_scan is not None and await self._publish_json(
+            f"{base}/scan", self._last_scan
+        ):
+            published += 1
+        return published
+
+    async def _poll_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.config.poll_interval_seconds)
+            with contextlib.suppress(Exception):
+                await self.publish_telemetry()
+
+    async def _broadcaster_loop(self) -> None:
+        broadcaster = get_broadcaster()
+        queue = await broadcaster.subscribe()
+        try:
+            while True:
+                msg = await queue.get()
+                if msg.get("event") != "playback.progress":
+                    continue
+                interval = self.config.progress_interval_seconds
+                if interval <= 0:
+                    continue
+                data = msg.get("data")
+                if not isinstance(data, dict):
+                    continue
+                key = str(data.get("session_key") or "")
+                now_mono = time.monotonic()
+                if now_mono - self._progress_sent_at.get(key, 0.0) < interval:
+                    continue
+                self._progress_sent_at[key] = now_mono
+                self._sessions.apply_event("playback.progress", data)
+                with contextlib.suppress(Exception):
+                    await self._publish_json(
+                        f"{self.config.base_topic}/now_playing",
+                        self._sessions.now_playing_payload(),
+                    )
+        finally:
+            await broadcaster.unsubscribe(queue)
+
+    async def on_event(self, event: ServerEvent) -> None:
+        if not self.config.is_configured or self._client is None or not self._client.connected:
+            return
+        base = self.config.base_topic
+        event_payload = {
+            "event": event.event_type,
+            "timestamp": event.timestamp.astimezone(UTC).isoformat(),
+            "data": event.payload,
+        }
+        await self._publish_json(
+            f"{base}/events/{event.event_type}",
+            event_payload,
+            retain=False,
+        )
+
+        if event.event_type.startswith("playback."):
+            self._sessions.apply_event(event.event_type, event.payload, now=event.timestamp)
+            now_playing = self._sessions.now_playing_payload()
+            await self._publish_json(f"{base}/now_playing", now_playing)
+            await self._publish_json(
+                f"{base}/state",
+                {
+                    "active_streams": now_playing["active_streams"],
+                    "state": "playing" if now_playing["active_streams"] > 0 else "idle",
+                    "scanning": False,
+                },
+            )
+            if event.event_type == "playback.stopped":
+                self._progress_sent_at.pop(str(event.payload.get("session_key") or ""), None)
+        elif event.event_type in {"scan.completed", "scan.failed"}:
+            result = event.payload.get("result") or {}
+            self._last_scan = {
+                "status": "failed" if event.event_type == "scan.failed" else "completed",
+                "finished_at": event.timestamp.astimezone(UTC).isoformat(),
+                "library_id": event.payload.get("library_id"),
+                "library_name": event.payload.get("library_name"),
+                "added": result.get("added", 0),
+                "updated": result.get("updated", 0),
+                "removed": result.get("removed", 0),
+                "error": event.payload.get("error"),
+            }
+            await self._publish_json(f"{base}/scan", self._last_scan)
+            await self.publish_telemetry()
+        elif event.event_type == "media.added":
+            await self.publish_telemetry()
+
+    def get_status_snapshot(self) -> dict[str, Any]:
+        return {
+            "connected": bool(self._client and self._client.connected),
+            "configured": self.config.is_configured,
+            "broker_host": self.config.broker_host,
+            "broker_port": self.config.broker_port,
+            "base_topic": self.config.base_topic,
+            "ha_discovery_enabled": self.config.ha_discovery_enabled,
+            "active_streams": len(self._sessions.active_sessions()),
+            "last_published_at": self._last_published_at,
+            "last_error": self._client.last_error if self._client else None,
+        }
+
+    def get_router(self) -> APIRouter:
+        if self._router is None:
+            self._router = create_mqtt_router()
+        return self._router
