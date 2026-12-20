@@ -5,7 +5,6 @@ import json
 import struct
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -166,7 +165,7 @@ def test_discovery_messages_structure() -> None:
     assert "homeassistant/sensor/hearth_abc/hearth_abc_movies/config" in topics
     assert "homeassistant/binary_sensor/hearth_abc/hearth_abc_scanning/config" in topics
     assert "homeassistant/button/hearth_abc/hearth_abc_scan_all_libraries/config" in topics
-    assert "homeassistant/button/hearth_abc/hearth_abc_scan_lib_1/config" in topics
+    assert "homeassistant/button/hearth_abc/hearth_abc_scan_lib-1/config" in topics
 
     for _, payload in msgs:
         assert payload["device"]["name"] == "My Hearth"
@@ -195,7 +194,11 @@ def test_session_tracker_lifecycle_and_prune() -> None:
     assert np["summary"] == "Dune (playing)"
     assert np["progress_pct"] == 25.0
 
-    tracker.apply_event("playback.paused", {"session_key": "u1:i1:d1", "position_ms": 60000}, now=t0)
+    tracker.apply_event(
+        "playback.paused",
+        {"session_key": "u1:i1:d1", "position_ms": 60000},
+        now=t0,
+    )
     assert tracker.now_playing_payload(now=t0)["summary"] == "Dune (paused)"
 
     # Expired after idle timeout

@@ -21,6 +21,22 @@ _TYPE_TO_KEY = {
 }
 
 
+def _safe_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_opt_int(value: Any, default: int | None) -> int | None:
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass(slots=True)
 class TrackedSession:
     session_key: str
@@ -42,7 +58,8 @@ class TrackedSession:
     def to_dict(self) -> dict[str, Any]:
         progress_pct: float | None = None
         if self.duration_ms and self.duration_ms > 0:
-            progress_pct = round(min(100.0, max(0.0, self.position_ms / self.duration_ms * 100.0)), 1)
+            pct = self.position_ms / self.duration_ms * 100.0
+            progress_pct = round(min(100.0, max(0.0, pct)), 1)
         return {
             "session_key": self.session_key,
             "user_id": self.user_id,
@@ -69,8 +86,18 @@ class SessionTracker:
         self._idle_timeout = idle_timeout
         self._sessions: dict[str, TrackedSession] = {}
 
-    def apply_event(self, event_type: str, data: dict[str, Any], now: datetime | None = None) -> None:
-        ts = now or datetime.now(UTC)
+    def apply_event(
+        self,
+        event_type: str,
+        data: dict[str, Any],
+        now: datetime | None = None,
+    ) -> None:
+        if now is None:
+            ts = datetime.now(UTC)
+        elif now.tzinfo is None:
+            ts = now.replace(tzinfo=UTC)
+        else:
+            ts = now.astimezone(UTC)
         session_key = str(data.get("session_key") or "").strip()
         if not session_key:
             user_id = str(data.get("user_id") or "")
@@ -89,23 +116,42 @@ class SessionTracker:
         elif event_type == "playback.paused":
             state = "paused"
 
+        subtitle = (
+            data.get("subtitle")
+            if "subtitle" in data
+            else (existing.subtitle if existing else None)
+        )
+        item_type = str(
+            data.get("type") or data.get("item_type") or (existing.item_type if existing else "")
+        )
+        play_method = str(
+            data.get("play_method") or (existing.play_method if existing else "direct_play")
+        )
+        position_ms = (
+            _safe_int(data.get("position_ms"), existing.position_ms if existing else 0)
+            if "position_ms" in data and data.get("position_ms") is not None
+            else (existing.position_ms if existing else 0)
+        )
+        duration_ms = _safe_opt_int(
+            data.get("duration_ms"),
+            existing.duration_ms if existing else None,
+        )
+
         self._sessions[session_key] = TrackedSession(
             session_key=session_key,
             user_id=str(data.get("user_id") or (existing.user_id if existing else "")),
             username=str(data.get("username") or (existing.username if existing else "")),
             item_id=str(data.get("item_id") or (existing.item_id if existing else "")),
             title=str(data.get("title") or (existing.title if existing else "")),
-            subtitle=data.get("subtitle") if "subtitle" in data else (existing.subtitle if existing else None),
-            item_type=str(data.get("type") or data.get("item_type") or (existing.item_type if existing else "")),
+            subtitle=subtitle,
+            item_type=item_type,
             state=state,
-            play_method=str(data.get("play_method") or (existing.play_method if existing else "direct_play")),
+            play_method=play_method,
             device_id=str(data.get("device_id") or (existing.device_id if existing else "")),
             device_name=str(data.get("device_name") or (existing.device_name if existing else "")),
             client_name=str(data.get("client_name") or (existing.client_name if existing else "")),
-            position_ms=int(data.get("position_ms") or 0),
-            duration_ms=int(data["duration_ms"]) if data.get("duration_ms") is not None else (
-                existing.duration_ms if existing else None
-            ),
+            position_ms=position_ms,
+            duration_ms=duration_ms,
             updated_at=ts,
         )
 
@@ -162,7 +208,9 @@ async def collect_library_snapshot(
         lib_rows = (await session.execute(select(Library).order_by(Library.name))).scalars().all()
         lib_counts_rows = (
             await session.execute(
-                select(MediaItem.library_id, func.count(MediaItem.id)).group_by(MediaItem.library_id)
+                select(MediaItem.library_id, func.count(MediaItem.id)).group_by(
+                    MediaItem.library_id
+                )
             )
         ).all()
         lib_counts = {str(lib_id): int(cnt) for lib_id, cnt in lib_counts_rows}
@@ -223,4 +271,6 @@ async def handle_command(
             _, created = await enqueue_scan(session, lib.id)
             if created:
                 queued += 1
+        if queued > 0:
+            await session.commit()
     return queued

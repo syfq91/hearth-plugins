@@ -11,15 +11,11 @@ PLUGIN_ID = "org.hearth.plugins.mqtt"
 
 
 async def _admin_headers(api_client: httpx.AsyncClient) -> dict[str, str]:
-    await api_client.post(
-        "/api/v1/auth/register",
-        json={"username": "admin", "password": "correct horse"},
-    )
     resp = await api_client.post(
-        "/api/v1/auth/login",
+        "/api/v1/auth/setup",
         json={"username": "admin", "password": "correct horse"},
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 201
     token = resp.json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
 

@@ -21,7 +21,7 @@ from app.core.plugins.manifest import PluginManifest
 from app.services.events import get_broadcaster
 from hearth_mqtt.config import MqttConfig, sanitize_object_id
 from hearth_mqtt.discovery import build_discovery_messages
-from hearth_mqtt.mqtt_client import AsyncMqttClient, MqttClientOptions
+from hearth_mqtt.mqtt_client import AsyncMqttClient, MqttClientOptions, MqttError
 from hearth_mqtt.router import create_mqtt_router
 from hearth_mqtt.state import SessionTracker, collect_library_snapshot, handle_command
 
@@ -45,22 +45,30 @@ class MqttPlugin(
         self._sessions = SessionTracker()
         self._last_scan: dict[str, Any] | None = None
         self._last_published_at: str | None = None
+        self._is_scanning: bool = False
+        self._published_discovery_topics: set[str] = set()
         self._poll_task: asyncio.Task[None] | None = None
         self._broadcaster_task: asyncio.Task[None] | None = None
+        self._reconfigure_task: asyncio.Task[None] | None = None
+        self._lifecycle_lock = asyncio.Lock()
         self._progress_sent_at: dict[str, float] = {}
         self._initialized = False
 
     def _load_or_create_node_id(self) -> str:
         node_file = self.context.data_dir / "node_id"
-        with contextlib.suppress(OSError):
+        try:
             if node_file.is_file():
                 existing = node_file.read_text(encoding="utf-8").strip()
                 if existing:
                     return sanitize_object_id(existing)
+        except OSError as exc:
+            self.context.logger.warning("Failed to read MQTT node_id file: %s", exc)
         node_id = sanitize_object_id(f"hearth_{uuid.uuid4().hex[:8]}")
-        with contextlib.suppress(OSError):
+        try:
             self.context.data_dir.mkdir(parents=True, exist_ok=True)
             node_file.write_text(node_id, encoding="utf-8")
+        except OSError as exc:
+            self.context.logger.warning("Failed to persist MQTT node_id file: %s", exc)
         return node_id
 
     def apply_configuration(self, config_data: dict[str, Any]) -> None:
@@ -69,22 +77,54 @@ class MqttPlugin(
         if not self._initialized:
             return
         if prev != self.config:
-            task = asyncio.create_task(self._restart_runtime(), name="mqtt-reconfigure")
-            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self.context.logger.debug("No running event loop for MQTT reconfiguration")
+                return
+            if self._reconfigure_task is not None and not self._reconfigure_task.done():
+                self._reconfigure_task.cancel()
+            task = loop.create_task(
+                self._restart_runtime(prev.availability_topic, prev.qos),
+                name="mqtt-reconfigure",
+            )
+            self._reconfigure_task = task
+
+            def _on_done(t: asyncio.Task[None]) -> None:
+                if t.cancelled():
+                    return
+                exc = t.exception()
+                if exc is not None:
+                    self.context.logger.exception("MQTT reconfiguration failed", exc_info=exc)
+
+            task.add_done_callback(_on_done)
 
     async def initialize(self) -> None:
-        self._node_id = self._load_or_create_node_id()
-        self._initialized = True
-        await self._start_runtime()
+        async with self._lifecycle_lock:
+            self._node_id = self._load_or_create_node_id()
+            self._initialized = True
+            await self._start_runtime()
 
     async def dispose(self) -> None:
         self._initialized = False
-        await self._stop_runtime()
+        reconf = self._reconfigure_task
+        if reconf is not None and not reconf.done():
+            reconf.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reconf
+        self._reconfigure_task = None
+        async with self._lifecycle_lock:
+            await self._stop_runtime()
 
-    async def _restart_runtime(self) -> None:
-        await self._stop_runtime()
-        if self._initialized:
-            await self._start_runtime()
+    async def _restart_runtime(
+        self,
+        offline_topic: str | None = None,
+        offline_qos: int | None = None,
+    ) -> None:
+        async with self._lifecycle_lock:
+            await self._stop_runtime(offline_topic=offline_topic, offline_qos=offline_qos)
+            if self._initialized:
+                await self._start_runtime()
 
     async def _start_runtime(self) -> None:
         if not self.config.is_configured:
@@ -122,7 +162,12 @@ class MqttPlugin(
                 self._broadcaster_loop(), name="mqtt-broadcaster"
             )
 
-    async def _stop_runtime(self) -> None:
+    async def _stop_runtime(
+        self,
+        *,
+        offline_topic: str | None = None,
+        offline_qos: int | None = None,
+    ) -> None:
         for task_attr in ("_poll_task", "_broadcaster_task"):
             task = getattr(self, task_attr)
             if task is not None:
@@ -132,8 +177,9 @@ class MqttPlugin(
                 setattr(self, task_attr, None)
         if self._client is not None:
             await self._client.stop(
-                offline_topic=self.config.availability_topic,
+                offline_topic=offline_topic or self.config.availability_topic,
                 offline_payload=b"offline",
+                offline_qos=self.config.qos if offline_qos is None else offline_qos,
             )
             self._client = None
 
@@ -152,8 +198,10 @@ class MqttPlugin(
         if payload.decode("utf-8", errors="ignore").strip().lower() == "online":
             await self.publish_discovery_and_state()
 
-    async def _handle_command_message(self, topic: str, _payload: bytes) -> None:
+    async def _handle_command_message(self, topic: str, payload: bytes) -> None:
         if not self.config.enable_commands:
+            return
+        if payload.decode("utf-8", errors="ignore").strip() != "PRESS":
             return
         queued = await handle_command(topic, self.config.base_topic, self.context.sessionmaker)
         if queued > 0:
@@ -185,6 +233,8 @@ class MqttPlugin(
         lib_payload, is_scanning, libraries = await collect_library_snapshot(
             self.context.sessionmaker
         )
+        self._is_scanning = is_scanning
+        current_topics: set[str] = set()
         if self.config.ha_discovery_enabled:
             for topic, cfg_payload in build_discovery_messages(
                 self.config,
@@ -198,7 +248,13 @@ class MqttPlugin(
                     qos=self.config.qos,
                     retain=True,
                 )
+                current_topics.add(topic)
                 published += 1
+        stale_topics = self._published_discovery_topics - current_topics
+        for stale in stale_topics:
+            with contextlib.suppress(MqttError, TimeoutError):
+                await self._client.publish(stale, b"", qos=self.config.qos, retain=True)
+        self._published_discovery_topics = current_topics
         published += await self._publish_snapshot(lib_payload, is_scanning)
         return published
 
@@ -206,6 +262,7 @@ class MqttPlugin(
         if self._client is None or not self._client.connected:
             return 0
         lib_payload, is_scanning, _ = await collect_library_snapshot(self.context.sessionmaker)
+        self._is_scanning = is_scanning
         return await self._publish_snapshot(lib_payload, is_scanning)
 
     async def _publish_snapshot(self, lib_payload: dict[str, Any], is_scanning: bool) -> int:
@@ -239,6 +296,7 @@ class MqttPlugin(
     async def _broadcaster_loop(self) -> None:
         broadcaster = get_broadcaster()
         queue = await broadcaster.subscribe()
+        last_active_streams: int | None = None
         try:
             while True:
                 msg = await queue.get()
@@ -256,15 +314,34 @@ class MqttPlugin(
                     continue
                 self._progress_sent_at[key] = now_mono
                 self._sessions.apply_event("playback.progress", data)
-                with contextlib.suppress(Exception):
-                    await self._publish_json(
-                        f"{self.config.base_topic}/now_playing",
-                        self._sessions.now_playing_payload(),
-                    )
+                now_playing = self._sessions.now_playing_payload()
+                active_keys = {s["session_key"] for s in now_playing["sessions"]}
+                self._progress_sent_at = {
+                    k: v for k, v in self._progress_sent_at.items() if k in active_keys
+                }
+                with contextlib.suppress(MqttError, TimeoutError):
+                    await self._publish_json(f"{self.config.base_topic}/now_playing", now_playing)
+                    if now_playing["active_streams"] != last_active_streams:
+                        last_active_streams = now_playing["active_streams"]
+                        await self._publish_json(
+                            f"{self.config.base_topic}/state",
+                            {
+                                "active_streams": now_playing["active_streams"],
+                                "state": "playing" if now_playing["active_streams"] > 0 else "idle",
+                                "scanning": self._is_scanning,
+                            },
+                        )
         finally:
             await broadcaster.unsubscribe(queue)
 
     async def on_event(self, event: ServerEvent) -> None:
+        if event.event_type.startswith("playback."):
+            self._sessions.apply_event(event.event_type, event.payload, now=event.timestamp)
+            if event.event_type == "playback.stopped":
+                self._progress_sent_at.pop(str(event.payload.get("session_key") or ""), None)
+        elif event.event_type in {"scan.completed", "scan.failed"}:
+            self._is_scanning = False
+
         if not self.config.is_configured or self._client is None or not self._client.connected:
             return
         base = self.config.base_topic
@@ -273,42 +350,46 @@ class MqttPlugin(
             "timestamp": event.timestamp.astimezone(UTC).isoformat(),
             "data": event.payload,
         }
-        await self._publish_json(
-            f"{base}/events/{event.event_type}",
-            event_payload,
-            retain=False,
-        )
-
-        if event.event_type.startswith("playback."):
-            self._sessions.apply_event(event.event_type, event.payload, now=event.timestamp)
-            now_playing = self._sessions.now_playing_payload()
-            await self._publish_json(f"{base}/now_playing", now_playing)
+        try:
             await self._publish_json(
-                f"{base}/state",
-                {
-                    "active_streams": now_playing["active_streams"],
-                    "state": "playing" if now_playing["active_streams"] > 0 else "idle",
-                    "scanning": False,
-                },
+                f"{base}/events/{event.event_type}",
+                event_payload,
+                retain=False,
             )
-            if event.event_type == "playback.stopped":
-                self._progress_sent_at.pop(str(event.payload.get("session_key") or ""), None)
-        elif event.event_type in {"scan.completed", "scan.failed"}:
-            result = event.payload.get("result") or {}
-            self._last_scan = {
-                "status": "failed" if event.event_type == "scan.failed" else "completed",
-                "finished_at": event.timestamp.astimezone(UTC).isoformat(),
-                "library_id": event.payload.get("library_id"),
-                "library_name": event.payload.get("library_name"),
-                "added": result.get("added", 0),
-                "updated": result.get("updated", 0),
-                "removed": result.get("removed", 0),
-                "error": event.payload.get("error"),
-            }
-            await self._publish_json(f"{base}/scan", self._last_scan)
-            await self.publish_telemetry()
-        elif event.event_type == "media.added":
-            await self.publish_telemetry()
+
+            if event.event_type.startswith("playback."):
+                now_playing = self._sessions.now_playing_payload()
+                await self._publish_json(f"{base}/now_playing", now_playing)
+                await self._publish_json(
+                    f"{base}/state",
+                    {
+                        "active_streams": now_playing["active_streams"],
+                        "state": "playing" if now_playing["active_streams"] > 0 else "idle",
+                        "scanning": self._is_scanning,
+                    },
+                )
+            elif event.event_type in {"scan.completed", "scan.failed"}:
+                result = event.payload.get("result") or {}
+                self._last_scan = {
+                    "status": "failed" if event.event_type == "scan.failed" else "completed",
+                    "finished_at": event.timestamp.astimezone(UTC).isoformat(),
+                    "library_id": event.payload.get("library_id"),
+                    "library_name": event.payload.get("library_name"),
+                    "added": result.get("added", 0),
+                    "updated": result.get("updated", 0),
+                    "removed": result.get("removed", 0),
+                    "error": event.payload.get("error"),
+                }
+                await self._publish_json(f"{base}/scan", self._last_scan)
+                await self.publish_telemetry()
+            elif event.event_type == "media.added":
+                await self.publish_telemetry()
+        except (MqttError, TimeoutError) as exc:
+            self.context.logger.warning(
+                "Failed to publish MQTT event %s: %s",
+                event.event_type,
+                exc,
+            )
 
     def get_status_snapshot(self) -> dict[str, Any]:
         return {

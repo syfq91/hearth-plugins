@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 
 from app.core.deps import RequireAdmin
 from app.core.errors import NotFoundError
 from app.core.plugins.base import PluginStatus
+from hearth_mqtt.mqtt_client import MqttError
 
 if TYPE_CHECKING:
     from mqtt.plugin import MqttPlugin
@@ -50,7 +51,18 @@ def create_mqtt_router() -> APIRouter:
     @router.post("/rediscover", response_model=MqttRediscoverResponse)
     async def rediscover(request: Request, _admin: RequireAdmin) -> MqttRediscoverResponse:
         plugin = _plugin(request)
-        count = await plugin.publish_discovery_and_state()
+        if not plugin.get_status_snapshot()["connected"]:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="MQTT client is not connected",
+            )
+        try:
+            count = await plugin.publish_discovery_and_state()
+        except (MqttError, TimeoutError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Failed to publish MQTT discovery: {exc}",
+            ) from exc
         return MqttRediscoverResponse(published=count)
 
     return router

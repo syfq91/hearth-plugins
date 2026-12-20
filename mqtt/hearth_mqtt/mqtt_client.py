@@ -5,6 +5,7 @@ import contextlib
 import logging
 import ssl
 import struct
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -19,6 +20,7 @@ _PINGRESP = 13
 _DISCONNECT = 14
 
 _MAX_REMAINING_LENGTH = 268_435_455
+_MAX_INCOMING_PACKET_BYTES = 16 * 1024 * 1024
 
 MessageCallback = Callable[[str, bytes], Awaitable[None]]
 ConnectCallback = Callable[[], Awaitable[None]]
@@ -105,7 +107,10 @@ class AsyncMqttClient:
         self._packet_id = 0
         self._pending_acks: dict[int, asyncio.Future[None]] = {}
         self._subscriptions: dict[str, MessageCallback] = {}
+        self._callback_tasks: set[asyncio.Task[None]] = set()
         self._on_connect: ConnectCallback | None = None
+        self._last_rx_monotonic: float = 0.0
+        self._ping_sent_at: float | None = None
         self.connected = False
         self.last_error: str | None = None
 
@@ -124,11 +129,18 @@ class AsyncMqttClient:
         self._stop.clear()
         self._runner_task = asyncio.create_task(self._run_loop(), name="mqtt-client-loop")
 
-    async def stop(self, *, offline_topic: str | None = None, offline_payload: bytes = b"") -> None:
+    async def stop(
+        self,
+        *,
+        offline_topic: str | None = None,
+        offline_payload: bytes = b"",
+        offline_qos: int | None = None,
+    ) -> None:
         self._stop.set()
         if self.connected and offline_topic:
+            qos = self.options.will_qos if offline_qos is None else offline_qos
             with contextlib.suppress(Exception):
-                await self.publish(offline_topic, offline_payload, qos=1, retain=True)
+                await self.publish(offline_topic, offline_payload, qos=qos, retain=True)
         if self.connected and self._writer is not None:
             with contextlib.suppress(Exception):
                 await self._send_bytes(build_packet(_DISCONNECT, 0, b""))
@@ -179,6 +191,8 @@ class AsyncMqttClient:
             if opts.password:
                 flags |= 0x40
                 payload.extend(encode_utf8(opts.password))
+        elif opts.password:
+            self._logger.warning("MQTT password is set without username; ignoring password")
 
         var_header = encode_utf8("MQTT") + bytes([4, flags]) + struct.pack("!H", opts.keepalive)
         return build_packet(_CONNECT, 0, var_header + bytes(payload))
@@ -238,9 +252,13 @@ class AsyncMqttClient:
         flags = first[0] & 0x0F
         multiplier = 1
         remaining = 0
-        for _ in range(4):
+        for i in range(4):
             byte = (await reader.readexactly(1))[0]
+            if i > 0 and byte == 0:
+                raise MqttError("Non-minimal MQTT remaining length encoding")
             remaining += (byte & 0x7F) * multiplier
+            if remaining > _MAX_INCOMING_PACKET_BYTES:
+                raise MqttError(f"Incoming MQTT packet exceeds {_MAX_INCOMING_PACKET_BYTES} bytes")
             if (byte & 0x80) == 0:
                 break
             multiplier *= 128
@@ -265,26 +283,53 @@ class AsyncMqttClient:
         self.last_error = None
 
     async def _keepalive_loop(self) -> None:
-        interval = max(5.0, self.options.keepalive * 0.75)
+        keepalive = max(5.0, float(self.options.keepalive))
+        interval = max(5.0, keepalive * 0.75)
         while not self._stop.is_set() and self.connected:
             await asyncio.sleep(interval)
             if not self.connected:
                 break
+            now = time.monotonic()
+            if self._ping_sent_at is not None and self._last_rx_monotonic < self._ping_sent_at:
+                raise MqttError("MQTT keepalive timeout: no PINGRESP received")
+            self._ping_sent_at = now
             await self._send_bytes(build_packet(_PINGREQ, 0, b""))
 
     async def _reader_loop(self) -> None:
         assert self._reader is not None
         while not self._stop.is_set():
             packet_type, flags, body = await self._read_packet(self._reader)
-            if packet_type in {_PUBACK, _SUBACK} and len(body) >= 2:
+            self._last_rx_monotonic = time.monotonic()
+            if packet_type == _PUBACK and len(body) >= 2:
                 (packet_id,) = struct.unpack("!H", body[:2])
                 fut = self._pending_acks.get(packet_id)
                 if fut is not None and not fut.done():
                     fut.set_result(None)
+            elif packet_type == _SUBACK and len(body) >= 2:
+                (packet_id,) = struct.unpack("!H", body[:2])
+                fut = self._pending_acks.get(packet_id)
+                if fut is not None and not fut.done():
+                    if len(body) >= 3 and body[2] == 0x80:
+                        fut.set_exception(MqttError("MQTT broker rejected subscription (0x80)"))
+                    else:
+                        fut.set_result(None)
             elif packet_type == _PUBLISH:
                 await self._handle_incoming_publish(flags, body)
             elif packet_type == _PINGRESP:
-                continue
+                self._ping_sent_at = None
+
+    async def _run_callback(
+        self, callback: MessageCallback, topic: str, payload: bytes
+    ) -> None:
+        try:
+            await callback(topic, payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._logger.exception(
+                "MQTT subscription callback failed",
+                extra={"topic": topic},
+            )
 
     async def _handle_incoming_publish(self, flags: int, body: bytes) -> None:
         if len(body) < 2:
@@ -295,23 +340,36 @@ class AsyncMqttClient:
             return
         topic = body[2:offset].decode("utf-8", errors="replace")
         qos = (flags >> 1) & 0x03
-        if qos > 0:
+        if qos == 1:
             if len(body) < offset + 2:
                 return
             (packet_id,) = struct.unpack("!H", body[offset : offset + 2])
             offset += 2
             await self._send_bytes(build_packet(_PUBACK, 0, struct.pack("!H", packet_id)))
+        elif qos >= 2:
+            self._logger.warning("Ignoring unsupported incoming MQTT QoS %d", qos)
+            return
         payload = body[offset:]
         for pattern, callback in list(self._subscriptions.items()):
             if topic_matches(pattern, topic):
-                try:
-                    await callback(topic, payload)
-                except Exception:
-                    self._logger.exception("MQTT subscription callback failed", extra={"topic": topic})
+                # Dispatch off the reader loop so callbacks can safely publish QoS 1.
+                task = asyncio.create_task(
+                    self._run_callback(callback, topic, payload),
+                    name="mqtt-sub-callback",
+                )
+                self._callback_tasks.add(task)
+                task.add_done_callback(self._callback_tasks.discard)
 
     async def _close_transport(self) -> None:
         self.connected = False
         self._connected.clear()
+        self._ping_sent_at = None
+        if self._callback_tasks:
+            tasks = list(self._callback_tasks)
+            self._callback_tasks.clear()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         for fut in self._pending_acks.values():
             if not fut.done():
                 fut.set_exception(MqttError("MQTT connection closed"))
@@ -330,15 +388,22 @@ class AsyncMqttClient:
             try:
                 await self._connect_once()
                 backoff = 1.0
+                self._last_rx_monotonic = time.monotonic()
+                self._ping_sent_at = None
                 reader_task = asyncio.create_task(self._reader_loop(), name="mqtt-reader")
                 ping_task = asyncio.create_task(self._keepalive_loop(), name="mqtt-keepalive")
                 try:
                     self.connected = True
                     for topic in list(self._subscriptions):
-                        await self.subscribe(topic)
+                        await self.subscribe(topic, qos=self.options.will_qos)
                     self._connected.set()
                     if self._on_connect is not None:
-                        await self._on_connect()
+                        try:
+                            await self._on_connect()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            self._logger.exception("MQTT on_connect callback failed")
                     done, pending = await asyncio.wait(
                         {reader_task, ping_task},
                         return_when=asyncio.FIRST_COMPLETED,

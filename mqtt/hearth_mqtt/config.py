@@ -1,15 +1,20 @@
 from __future__ import annotations
 
-import os
 import re
+import uuid
 
 from pydantic import BaseModel, Field, field_validator
 
 _TOPIC_SEGMENT_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+_PROCESS_CLIENT_SUFFIX = uuid.uuid4().hex[:8]
 
 
 def clean_topic(value: str, fallback: str) -> str:
-    cleaned = "/".join(part for part in value.strip().split("/") if part and part not in {"#", "+"})
+    cleaned = "/".join(
+        part
+        for part in value.strip().split("/")
+        if part and "#" not in part and "+" not in part and "\x00" not in part
+    )
     return cleaned or fallback
 
 
@@ -58,7 +63,7 @@ class MqttConfig(BaseModel):
     @property
     def process_client_id(self) -> str:
         base = self.client_id or "hearth"
-        return f"{base}-{os.getpid()}"
+        return f"{base}-{_PROCESS_CLIENT_SUFFIX}"
 
     @property
     def is_configured(self) -> bool:
