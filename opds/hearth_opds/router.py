@@ -294,11 +294,22 @@ def create_opds_router(plugin: OpdsPlugin) -> APIRouter:
         progress = await progress_map(session, user, [item.id for item in items])
         counts: dict[str, int] = {}
         if plugin.config.enable_page_streaming:
-            for item in items:
-                media_file = item_file(item)
-                if media_file is None:
-                    continue
-                counts[item.id] = await asyncio.to_thread(count_pages, Path(media_file.path))
+            semaphore = asyncio.Semaphore(6)
+
+            async def _count_item(item_id: str, path_str: str) -> tuple[str, int]:
+                async with semaphore:
+                    return item_id, await asyncio.to_thread(count_pages, Path(path_str))
+
+            targets = [
+                (item.id, media_file.path)
+                for item in items
+                if (media_file := item_file(item)) is not None
+            ]
+            if targets:
+                results = await asyncio.gather(
+                    *(_count_item(item_id, path_str) for item_id, path_str in targets)
+                )
+                counts = dict(results)
         feed = books_feed(
             base_url(request),
             request_href(request),
@@ -871,7 +882,7 @@ def create_opds_router(plugin: OpdsPlugin) -> APIRouter:
         if image is None or image.item_id != book_id:
             raise NotFoundError("Cover not found", code="cover_not_found")
         original = Path(image.local_path)
-        if not original.is_file():
+        if not await asyncio.to_thread(original.is_file):
             raise NotFoundError("Cover not found", code="cover_not_found")
         pipeline = get_image_pipeline(request)
         variant = await pipeline.ensure_variant(
@@ -1162,48 +1173,65 @@ def create_opds_router(plugin: OpdsPlugin) -> APIRouter:
         except ProgressionError as exc:
             return problem(exc.status, exc.error, exc.title)
 
+        from sqlalchemy.exc import IntegrityError
+
         modified: datetime = values["modified"]  # type: ignore[assignment]
-        existing = await session.get(BookProgress, (user.id, book_id))
-        if existing is not None and modified < _aware(existing.updated_at):
-            return problem(
-                409, "progression-date", "A more recent progression point is already available."
-            )
-
-        created = existing is None
-        if existing is None:
-            existing = BookProgress(
-                user_id=user.id,
-                book_id=book_id,
-                locator=values["locator"] or "",  # type: ignore[arg-type]
-                percentage=values["percentage"],  # type: ignore[arg-type]
-                device_name=values["device_name"],  # type: ignore[arg-type]
-                completed=bool(values["completed"]),
-                updated_at=modified,
-            )
-            session.add(existing)
-        else:
-            existing.locator = values["locator"] or existing.locator  # type: ignore[assignment]
-            existing.percentage = values["percentage"]  # type: ignore[assignment]
-            existing.device_name = values["device_name"] or existing.device_name  # type: ignore[assignment]
-            existing.completed = bool(values["completed"])
-            existing.updated_at = modified
-
-        state = await session.get(UserItemState, (user.id, book_id))
-        played = bool(values["completed"])
-        if state is None:
-            session.add(
-                UserItemState(
-                    user_id=user.id,
-                    item_id=book_id,
-                    played=played,
-                    last_played_at=datetime.now(UTC),
+        created = False
+        existing: BookProgress | None = None
+        for attempt in range(2):
+            existing = await session.get(BookProgress, (user.id, book_id))
+            if existing is not None and modified < _aware(existing.updated_at):
+                return problem(
+                    409, "progression-date", "A more recent progression point is already available."
                 )
-            )
-        else:
-            state.played = played
-            state.last_played_at = datetime.now(UTC)
 
-        await session.commit()
+            created = existing is None
+            if existing is None:
+                existing = BookProgress(
+                    user_id=user.id,
+                    book_id=book_id,
+                    locator=values["locator"] or "",  # type: ignore[arg-type]
+                    percentage=values["percentage"],  # type: ignore[arg-type]
+                    device_name=values["device_name"],  # type: ignore[arg-type]
+                    completed=bool(values["completed"]),
+                    updated_at=modified,
+                )
+                session.add(existing)
+            else:
+                new_locator = values["locator"]
+                if new_locator:
+                    existing.locator = new_locator  # type: ignore[assignment]
+                elif values["percentage"] != existing.percentage:
+                    existing.locator = ""
+                existing.percentage = values["percentage"]  # type: ignore[assignment]
+                existing.device_name = values["device_name"] or existing.device_name  # type: ignore[assignment]
+                existing.completed = bool(values["completed"])
+                existing.updated_at = modified
+
+            state = await session.get(UserItemState, (user.id, book_id))
+            completed = bool(values["completed"])
+            if state is None:
+                session.add(
+                    UserItemState(
+                        user_id=user.id,
+                        item_id=book_id,
+                        played=completed,
+                        last_played_at=datetime.now(UTC),
+                    )
+                )
+            else:
+                if completed:
+                    state.played = True
+                state.last_played_at = datetime.now(UTC)
+
+            try:
+                await session.commit()
+                break
+            except IntegrityError:
+                await session.rollback()
+                if attempt == 1:
+                    raise
+        assert existing is not None
         return progression_response(existing, user, status=201 if created else 200)
 
     @router.put("/optimized/progression/{book_id}")

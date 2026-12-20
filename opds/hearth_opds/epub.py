@@ -7,6 +7,7 @@ import hashlib
 import io
 import logging
 import os
+import tempfile
 import threading
 import zipfile
 from dataclasses import dataclass
@@ -19,7 +20,9 @@ from hearth_opds.constants import OPTIMIZED_CACHE_VERSION
 logger = logging.getLogger("hearth.plugins.opds.epub")
 
 MAX_ENTRY_BYTES = 100 * 1024 * 1024
-MAX_OUTPUT_BYTES = 1024 * 1024 * 1024
+MAX_OUTPUT_BYTES = 256 * 1024 * 1024
+MAX_ARCHIVE_ENTRIES = 10_000
+MAX_IMAGE_PIXELS = 40_000_000
 MAX_CACHE_ENTRIES = 256
 MIMETYPE_ENTRY = "mimetype"
 MIMETYPE_CONTENT = b"application/epub+zip"
@@ -74,12 +77,16 @@ def optimize_epub(
     key = cache_key(book_id, source, max_dimension, quality, stat)
     cached = cache_dir / f"{key}.epub"
     if _valid_cache(cached):
+        with contextlib.suppress(OSError):
+            os.utime(cached, None)
         return OptimizedEpubResult(cached, False)
 
     gate = _lock_for(key)
     with gate:
         try:
             if _valid_cache(cached):
+                with contextlib.suppress(OSError):
+                    os.utime(cached, None)
                 return OptimizedEpubResult(cached, False)
             repacked = _repack(source, cached, max_dimension, quality)
             return repacked if repacked is not None else OptimizedEpubResult(source, False)
@@ -113,9 +120,12 @@ def _repack(
     cache_dir = destination.parent
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=cache_dir, suffix=".epub.tmp", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
     except OSError:
         return None
-    temporary = destination.with_suffix(".epub.tmp")
 
     try:
         downscaled = _write_repacked(source, temporary, max_dimension, quality)
@@ -137,6 +147,8 @@ def _write_repacked(
     """Write a repacked EPUB to ``temporary``; return whether images changed."""
     with zipfile.ZipFile(source, "r") as archive:
         infos = archive.infolist()
+        if len(infos) > MAX_ARCHIVE_ENTRIES:
+            return False
         mimetype = next((info for info in infos if info.filename == MIMETYPE_ENTRY), None)
         if mimetype is None:
             return False
@@ -181,11 +193,21 @@ def _read_limited(
 ) -> bytes | None:
     if info.file_size > limit:
         return None
+    chunks: list[bytes] = []
+    total = 0
     try:
-        data = archive.read(info)
+        with archive.open(info, "r") as stream:
+            while True:
+                chunk = stream.read(min(65536, limit + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    return None
+                chunks.append(chunk)
     except (OSError, RuntimeError, ValueError, zipfile.BadZipFile):
         return None
-    return data if len(data) <= limit else None
+    return b"".join(chunks)
 
 
 def _write_entry(
@@ -209,8 +231,12 @@ def _downscale(
 ) -> tuple[bytes, bool]:
     try:
         with Image.open(io.BytesIO(data)) as source:
-            if getattr(source, "n_frames", 1) != 1 or max(source.size) <= max_dimension:
+            width, height = source.size
+            if width * height > MAX_IMAGE_PIXELS:
                 return data, False
+            if getattr(source, "n_frames", 1) != 1 or max(width, height) <= max_dimension:
+                return data, False
+            source.draft(source.mode, (max_dimension, max_dimension))
             image = source.copy()
             image.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
             if image_format == "JPEG" and image.mode not in ("RGB", "L"):
@@ -227,16 +253,21 @@ def _downscale(
 
 
 def _evict_if_needed(cache_dir: Path) -> None:
+    entries: list[tuple[float, Path]] = []
     try:
-        files = sorted(
-            (path for path in cache_dir.glob("*.epub") if path.is_file()),
-            key=lambda path: path.stat().st_mtime,
-        )
+        candidates = list(cache_dir.glob("*.epub"))
     except OSError:
         return
-    if len(files) < MAX_CACHE_ENTRIES:
+    for path in candidates:
+        try:
+            if path.is_file():
+                entries.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    if len(entries) < MAX_CACHE_ENTRIES:
         return
-    count = max(1, MAX_CACHE_ENTRIES // 4)
-    for path in files[:count]:
+    entries.sort(key=lambda item: item[0])
+    count = max(len(entries) - MAX_CACHE_ENTRIES + 1, MAX_CACHE_ENTRIES // 4)
+    for _, path in entries[:count]:
         with contextlib.suppress(OSError):
             path.unlink()

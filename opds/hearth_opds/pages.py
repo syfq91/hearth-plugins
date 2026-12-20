@@ -6,6 +6,7 @@ import asyncio
 import io
 import logging
 import os
+import threading
 import zipfile
 from collections import OrderedDict
 from datetime import datetime
@@ -22,7 +23,8 @@ logger = logging.getLogger("hearth.plugins.opds.pages")
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 STREAMABLE_CONTAINERS = ("cbz", "zip", "cbr", "pdf")
-_COUNT_CACHE: OrderedDict[tuple[str, int, float], int] = OrderedDict()
+_COUNT_CACHE: OrderedDict[tuple[str, int, int], int] = OrderedDict()
+_COUNT_CACHE_LOCK = threading.Lock()
 _COUNT_CACHE_LIMIT = 512
 
 
@@ -61,35 +63,40 @@ def count_pages(path: Path) -> int:
         stat = path.stat()
     except OSError:
         return 0
-    key = (str(path), stat.st_size, stat.st_mtime)
-    if key in _COUNT_CACHE:
-        _COUNT_CACHE.move_to_end(key)
-        return _COUNT_CACHE[key]
-    count = _count_uncached(path)
-    _COUNT_CACHE[key] = count
-    if len(_COUNT_CACHE) > _COUNT_CACHE_LIMIT:
-        _COUNT_CACHE.popitem(last=False)
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    with _COUNT_CACHE_LOCK:
+        if key in _COUNT_CACHE:
+            _COUNT_CACHE.move_to_end(key)
+            return _COUNT_CACHE[key]
+    count, ok = _count_uncached(path)
+    if ok:
+        with _COUNT_CACHE_LOCK:
+            _COUNT_CACHE[key] = count
+            if len(_COUNT_CACHE) > _COUNT_CACHE_LIMIT:
+                _COUNT_CACHE.popitem(last=False)
     return count
 
 
-def _count_uncached(path: Path) -> int:
+def _count_uncached(path: Path) -> tuple[int, bool]:
     suffix = path.suffix.lower()
     try:
         if suffix == ".pdf":
             import pypdf
 
-            return len(pypdf.PdfReader(str(path)).pages)
+            with path.open("rb") as fh:
+                return len(pypdf.PdfReader(fh).pages), True
         if suffix == ".cbr":
             import rarfile
 
             with rarfile.RarFile(path, "r") as archive:
-                return len(_image_names(archive.namelist()))
+                return len(_image_names(archive.namelist())), True
         if suffix in (".cbz", ".zip") or zipfile.is_zipfile(path):
             with zipfile.ZipFile(path, "r", metadata_encoding="utf-8") as archive:
-                return len(_image_names(archive.namelist()))
+                return len(_image_names(archive.namelist())), True
     except Exception as exc:
         logger.debug("Could not count pages for %s: %s", path, exc)
-    return 0
+        return 0, False
+    return 0, True
 
 
 def _image_names(names: list[str]) -> list[str]:

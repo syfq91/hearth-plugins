@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -209,9 +210,12 @@ def _book_entry(
     return entry
 
 
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def serialize(root: ET.Element) -> str:
     """Serialize a feed with the namespace declarations PSE clients expect."""
-    body = ET.tostring(root, encoding="unicode")
+    body = _ILLEGAL_XML_CHARS_RE.sub("", ET.tostring(root, encoding="unicode"))
     declaration = (
         f'<feed xmlns="{ATOM_NS}" xmlns:opds="{OPDS_NS}" '
         f'xmlns:dcterms="{DCTERMS_NS}" xmlns:pse="{PSE_NS}" '
@@ -300,7 +304,7 @@ def letters_feed(base_url: str, optimized: bool = False) -> ET.Element:
     feed = _feed(
         "Alphabetical",
         base_url,
-        f"{base_url}{path}/books",
+        f"{base_url}{path}/books/letters",
         navigation=True,
         optimized=optimized,
         up_href=f"{base_url}{path}",

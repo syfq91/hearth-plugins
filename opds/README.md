@@ -83,8 +83,8 @@ Each book entry advertises:
 ```
 
 `GET` returns a progression document, or a successful empty payload when the
-book has never been opened. `PUT` accepts a document with `modified`,
-`device`, and `progression` (0 to 1), plus optional `title` and `references`.
+book has never been opened. `PUT` accepts a document with `modified` and `progression` (0 to 1), plus optional
+`device`, `title`, and `references`.
 Responses use `Cache-Control: no-store` because positions are personal.
 
 Documents map to Hearth's per-user `BookProgress` table: `progression` comes

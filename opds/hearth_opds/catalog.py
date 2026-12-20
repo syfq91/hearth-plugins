@@ -70,7 +70,9 @@ def _apply_filters(
     if series_id:
         query = query.where(Book.series_id == series_id)
     if letter:
-        query = query.where(func.upper(MediaItem.sort_title).startswith(letter.upper()))
+        query = query.where(
+            func.upper(MediaItem.sort_title).startswith(letter.upper(), autoescape=True)
+        )
     if term:
         pattern = f"%{term}%"
         query = query.outerjoin(Author, Book.author_id == Author.id).outerjoin(
@@ -97,7 +99,7 @@ def _apply_filters(
         )
     if folder_prefix:
         query = query.join(MediaFile, MediaFile.item_id == MediaItem.id).where(
-            MediaFile.path.startswith(folder_prefix),
+            MediaFile.path.startswith(folder_prefix, autoescape=True),
             MediaFile.missing_since.is_(None),
         )
     return query
@@ -106,6 +108,7 @@ def _apply_filters(
 def _count_query(user: User, **filters: Any) -> Any:
     query = (
         select(func.count(MediaItem.id.distinct()))
+        .where(is_visible())
         .join(Book, Book.item_id == MediaItem.id)
         .where(MediaItem.type == "book")
     )
@@ -274,23 +277,25 @@ async def find_genre(session: AsyncSession, user: User, genre_id: str) -> Genre 
 
 async def list_root_folders(session: AsyncSession, user: User) -> list[FolderInfo]:
     """Return book library roots the user may browse."""
-    rows = list(
-        await session.scalars(
-            select(LibraryPath)
+    rows = (
+        await session.execute(
+            select(LibraryPath, Library)
             .join(Library, Library.id == LibraryPath.library_id)
             .where(Library.type == "book")
             .order_by(Library.name.asc(), LibraryPath.path.asc())
         )
-    )
+    ).all()
     indexes: dict[str, int] = {}
+    access_cache: dict[str, bool] = {}
     folders: list[FolderInfo] = []
-    for root in rows:
+    for root, library in rows:
         index = indexes.get(root.library_id, 0)
         indexes[root.library_id] = index + 1
-        if not await user_can_access_library(session, user, root.library_id):
-            continue
-        library = await session.get(Library, root.library_id)
-        if library is None:
+        allowed = access_cache.get(root.library_id)
+        if allowed is None:
+            allowed = await user_can_access_library(session, user, root.library_id)
+            access_cache[root.library_id] = allowed
+        if not allowed:
             continue
         label = Path(root.path).name or root.path
         name = label if index == 0 else f"{library.name} - {label}"
@@ -368,7 +373,7 @@ async def folder_child_names(session: AsyncSession, folder: FolderInfo) -> list[
             MediaItem.library_id == folder.library_id,
             MediaItem.type == "book",
             MediaFile.missing_since.is_(None),
-            MediaFile.path.startswith(folder.prefix),
+            MediaFile.path.startswith(folder.prefix, autoescape=True),
             is_visible(),
         )
         .distinct()

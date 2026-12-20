@@ -152,6 +152,7 @@ async def resolve_user(
     header = request.headers.get("authorization", "")
     scheme, _, token = header.partition(" ")
     scheme = scheme.lower()
+    token = token.strip()
     ip_key = f"opds-ip:{client_ip(request, settings)}"
     retry_after = limiter.retry_after(ip_key)
     if retry_after > 0:
