@@ -169,7 +169,13 @@ def test_discovery_messages_structure() -> None:
 
     for _, payload in msgs:
         assert payload["device"]["name"] == "My Hearth"
+        assert payload["device"]["identifiers"] == ["hearth_abc"]
         assert payload["availability"][0]["topic"] == "hearth/status"
+
+    default_msgs = build_discovery_messages(cfg, "hearth", "1.0.0")
+    assert default_msgs[0][1]["device"]["identifiers"] == ["hearth"]
+    custom_msgs = build_discovery_messages(cfg, "livingroom", "1.0.0")
+    assert custom_msgs[0][1]["device"]["identifiers"] == ["hearth_livingroom"]
 
 
 def test_session_tracker_lifecycle_and_prune() -> None:
@@ -265,4 +271,66 @@ async def test_plugin_events_and_command_handling(
             assert len(jobs) == 1
     finally:
         await plugin.dispose()
+        await broker.stop()
+
+
+@pytest.mark.asyncio
+async def test_plugin_deterministic_node_id_and_stale_discovery_cleanup(
+    db_settings: Settings,
+    db_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    broker = FakeMqttBroker()
+    await broker.start()
+    manifest = load_manifest(Path(__file__).resolve().parents[2] / "mqtt" / "plugin.json")
+    logger = __import__("logging").getLogger("test.mqtt")
+
+    stale_topic = "homeassistant/sensor/hearth_old12345/hearth_old12345_movies/config"
+    data_dir_a = tmp_path / "mqtt_a"
+    data_dir_a.mkdir(parents=True)
+    (data_dir_a / "discovery_topics.json").write_text(
+        json.dumps([stale_topic]), encoding="utf-8"
+    )
+
+    plugin_a = MqttPlugin(
+        PluginContext(
+            settings=db_settings,
+            sessionmaker=db_sessionmaker,
+            logger=logger,
+            data_dir=data_dir_a,
+            plugin_dir=Path(__file__).resolve().parents[2] / "mqtt",
+        ),
+        manifest,
+    )
+    plugin_a.apply_configuration({"broker_host": "127.0.0.1", "broker_port": broker.port})
+    await plugin_a.initialize()
+    try:
+        assert plugin_a._client is not None
+        assert await plugin_a._client.wait_connected(timeout=3.0)
+        await asyncio.sleep(0.05)
+        assert plugin_a._node_id == "hearth"
+        assert (stale_topic, b"", True) in broker.published
+        saved = json.loads((data_dir_a / "discovery_topics.json").read_text(encoding="utf-8"))
+        assert stale_topic not in saved
+        assert "homeassistant/sensor/hearth/hearth_movies/config" in saved
+    finally:
+        await plugin_a.dispose()
+
+    # A fresh data_dir with the same base_topic derives the exact same node_id.
+    plugin_b = MqttPlugin(
+        PluginContext(
+            settings=db_settings,
+            sessionmaker=db_sessionmaker,
+            logger=logger,
+            data_dir=tmp_path / "mqtt_b",
+            plugin_dir=Path(__file__).resolve().parents[2] / "mqtt",
+        ),
+        manifest,
+    )
+    plugin_b.apply_configuration({"broker_host": "127.0.0.1", "broker_port": broker.port})
+    await plugin_b.initialize()
+    try:
+        assert plugin_b._node_id == plugin_a._node_id == "hearth"
+    finally:
+        await plugin_b.dispose()
         await broker.stop()

@@ -6,8 +6,13 @@ from hearth_mqtt.config import MqttConfig, sanitize_object_id
 
 
 def build_device_info(config: MqttConfig, node_id: str, sw_version: str) -> dict[str, Any]:
+    identifier = (
+        node_id
+        if node_id == "hearth" or node_id.startswith("hearth_")
+        else f"hearth_{node_id}"
+    )
     return {
-        "identifiers": [f"hearth_{node_id}"],
+        "identifiers": [identifier],
         "name": config.device_name or "Hearth",
         "manufacturer": "Hearth",
         "model": "Hearth Media Server",

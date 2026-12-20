@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import json
 import time
-import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -54,22 +53,37 @@ class MqttPlugin(
         self._progress_sent_at: dict[str, float] = {}
         self._initialized = False
 
-    def _load_or_create_node_id(self) -> str:
-        node_file = self.context.data_dir / "node_id"
+    def _derive_node_id(self) -> str:
+        return sanitize_object_id(self.config.base_topic or self.config.client_id or "hearth")
+
+    def _discovery_state_file(self):
+        return self.context.data_dir / "discovery_topics.json"
+
+    def _load_published_discovery_topics(self) -> set[str]:
+        state_file = self._discovery_state_file()
         try:
-            if node_file.is_file():
-                existing = node_file.read_text(encoding="utf-8").strip()
-                if existing:
-                    return sanitize_object_id(existing)
-        except OSError as exc:
-            self.context.logger.warning("Failed to read MQTT node_id file: %s", exc)
-        node_id = sanitize_object_id(f"hearth_{uuid.uuid4().hex[:8]}")
+            if state_file.is_file():
+                raw = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    return {item for item in raw if isinstance(item, str) and item}
+        except (OSError, ValueError) as exc:
+            self.context.logger.warning(
+                "Failed to read MQTT discovery state file: %s", exc
+            )
+        return set()
+
+    def _save_published_discovery_topics(self, topics: set[str]) -> None:
+        state_file = self._discovery_state_file()
         try:
             self.context.data_dir.mkdir(parents=True, exist_ok=True)
-            node_file.write_text(node_id, encoding="utf-8")
+            state_file.write_text(
+                json.dumps(sorted(topics), separators=(",", ":")),
+                encoding="utf-8",
+            )
         except OSError as exc:
-            self.context.logger.warning("Failed to persist MQTT node_id file: %s", exc)
-        return node_id
+            self.context.logger.warning(
+                "Failed to persist MQTT discovery state file: %s", exc
+            )
 
     def apply_configuration(self, config_data: dict[str, Any]) -> None:
         prev = self.config
@@ -101,7 +115,8 @@ class MqttPlugin(
 
     async def initialize(self) -> None:
         async with self._lifecycle_lock:
-            self._node_id = self._load_or_create_node_id()
+            self._node_id = self._derive_node_id()
+            self._published_discovery_topics = self._load_published_discovery_topics()
             self._initialized = True
             await self._start_runtime()
 
@@ -129,6 +144,7 @@ class MqttPlugin(
     async def _start_runtime(self) -> None:
         if not self.config.is_configured:
             return
+        self._node_id = self._derive_node_id()
         opts = MqttClientOptions(
             host=self.config.broker_host,
             port=self.config.broker_port,
@@ -251,10 +267,17 @@ class MqttPlugin(
                 current_topics.add(topic)
                 published += 1
         stale_topics = self._published_discovery_topics - current_topics
+        cleared_topics: set[str] = set()
         for stale in stale_topics:
-            with contextlib.suppress(MqttError, TimeoutError):
+            try:
                 await self._client.publish(stale, b"", qos=self.config.qos, retain=True)
-        self._published_discovery_topics = current_topics
+                cleared_topics.add(stale)
+            except (MqttError, TimeoutError):
+                pass
+        updated_topics = current_topics | (stale_topics - cleared_topics)
+        if updated_topics != self._published_discovery_topics:
+            self._published_discovery_topics = updated_topics
+            self._save_published_discovery_topics(updated_topics)
         published += await self._publish_snapshot(lib_payload, is_scanning)
         return published
 
