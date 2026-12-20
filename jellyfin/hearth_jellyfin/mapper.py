@@ -75,9 +75,15 @@ def ms_to_ticks(ms: int | None) -> int:
 
 def ticks_to_ms(ticks: int | None) -> int:
     """Convert Jellyfin ticks to milliseconds."""
-    if ticks is None or ticks <= 0:
+    if ticks is None:
         return 0
-    return int(ticks // TICKS_PER_MS)
+    try:
+        value = int(ticks)
+    except (TypeError, ValueError):
+        return 0
+    if value <= 0:
+        return 0
+    return int(value // TICKS_PER_MS)
 
 
 def format_jf_premiere_date(value: str | None) -> str | None:

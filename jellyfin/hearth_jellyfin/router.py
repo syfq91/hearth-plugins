@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import shutil
@@ -138,23 +139,36 @@ _STATE_LOCK = LoopAwareLock()
 _AUDIO_HLS_SESSIONS: dict[str, dict[str, Any]] = {}
 _AUDIO_HLS_MAX_AGE_SECONDS = 3600.0
 _AUDIO_HLS_SEGMENT_RE = re.compile(r"^seg_\d+\.ts$")
+_AUDIO_HLS_MAX_SESSIONS = 16
 
 
-def _drop_audio_hls_session(session_id: str) -> None:
+async def _drop_audio_hls_session(session_id: str) -> None:
     session = _AUDIO_HLS_SESSIONS.pop(session_id, None)
     if session is None:
         return
     proc = session.get("proc")
     if proc is not None and proc.returncode is None:
         proc.terminate()
-    shutil.rmtree(session.get("dir"), ignore_errors=True)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except TimeoutError:
+            proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+    output_dir = session.get("dir")
+    if output_dir is not None:
+        await asyncio.to_thread(shutil.rmtree, output_dir, True)
 
 
-def _prune_audio_hls_sessions() -> None:
+async def _prune_audio_hls_sessions() -> None:
     now = time.monotonic()
-    for session_id, session in list(_AUDIO_HLS_SESSIONS.items()):
-        if now - float(session.get("last_seen", now)) > _AUDIO_HLS_MAX_AGE_SECONDS:
-            _drop_audio_hls_session(session_id)
+    stale = [
+        session_id
+        for session_id, session in list(_AUDIO_HLS_SESSIONS.items())
+        if now - float(session.get("last_seen", now)) > _AUDIO_HLS_MAX_AGE_SECONDS
+    ]
+    for session_id in stale:
+        await _drop_audio_hls_session(session_id)
 
 
 def _universal_needs_transcode(
@@ -200,10 +214,16 @@ async def _start_audio_hls_session(
     start_ticks: int = 0,
 ) -> str | None:
     """Transcode one audio file to HLS (AAC/TS) and return the session id."""
-    _prune_audio_hls_sessions()
+    await _prune_audio_hls_sessions()
+    if len(_AUDIO_HLS_SESSIONS) >= _AUDIO_HLS_MAX_SESSIONS:
+        oldest_id = min(
+            _AUDIO_HLS_SESSIONS,
+            key=lambda sid: float(_AUDIO_HLS_SESSIONS[sid].get("last_seen", 0.0)),
+        )
+        await _drop_audio_hls_session(oldest_id)
     session_id = uuid.uuid4().hex
     output_dir = Path(settings.transcode_dir) / f"jf-audio-{session_id}"
-    output_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(output_dir.mkdir, parents=True, exist_ok=True)
     playlist = output_dir / "stream.m3u8"
     cmd = [settings.ffmpeg_binary, "-hide_banner", "-loglevel", "error", "-y"]
     start_seconds = ticks_to_ms(start_ticks) / 1000.0
@@ -231,15 +251,18 @@ async def _start_audio_hls_session(
         str(output_dir / "seg_%03d.ts"),
         str(playlist),
     ]
-    log_handle = open(output_dir / "ffmpeg.log", "ab")  # noqa: SIM115 - kept for proc lifetime
+    log_handle = await asyncio.to_thread(open, output_dir / "ffmpeg.log", "ab")
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=log_handle
         )
     except OSError:
         log_handle.close()
-        shutil.rmtree(output_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, output_dir, True)
         return None
+    finally:
+        if not log_handle.closed:
+            log_handle.close()
     _AUDIO_HLS_SESSIONS[session_id] = {
         "proc": proc,
         "dir": output_dir,
@@ -247,18 +270,17 @@ async def _start_audio_hls_session(
         "last_seen": time.monotonic(),
     }
     for _ in range(50):
-        if playlist.is_file():
+        if await asyncio.to_thread(playlist.is_file):
             return session_id
         if proc.returncode is not None:
             break
         await asyncio.sleep(0.1)
-    _drop_audio_hls_session(session_id)
-    log_handle.close()
+    await _drop_audio_hls_session(session_id)
     return None
 
 
-def _get_audio_hls_session(session_id: str, item_id: str) -> dict[str, Any] | None:
-    _prune_audio_hls_sessions()
+async def _get_audio_hls_session(session_id: str, item_id: str) -> dict[str, Any] | None:
+    await _prune_audio_hls_sessions()
     session = _AUDIO_HLS_SESSIONS.get(session_id)
     # Accept compact (client) and dashed (stored) item id forms either way.
     if session is None or str(session.get("item_id", "")).replace("-", "") != item_id.replace(
@@ -1656,9 +1678,13 @@ def create_jellyfin_router() -> APIRouter:
         }
         if not lib_ids:
             return counts
-        items = list(
-            await session.scalars(select(MediaItem).where(MediaItem.library_id.in_(lib_ids)))
-        )
+        rows = (
+            await session.execute(
+                select(MediaItem.type, MediaItem.content_rating, func.count(MediaItem.id))
+                .where(MediaItem.library_id.in_(lib_ids))
+                .group_by(MediaItem.type, MediaItem.content_rating)
+            )
+        ).all()
         type_map = {
             "movie": "MovieCount",
             "series": "SeriesCount",
@@ -1668,13 +1694,14 @@ def create_jellyfin_router() -> APIRouter:
             "track": "SongCount",
             "book": "BookCount",
         }
-        for it in items:
-            if not is_rating_permitted(it.content_rating, user.max_rating):
+        for item_type, content_rating, row_count in rows:
+            if not is_rating_permitted(content_rating, user.max_rating):
                 continue
-            counts["ItemCount"] += 1
-            key = type_map.get(it.type)
+            n = int(row_count)
+            counts["ItemCount"] += n
+            key = type_map.get(item_type)
             if key:
-                counts[key] += 1
+                counts[key] += n
         return counts
 
     @router.get("/Items/Filters")
@@ -2259,9 +2286,11 @@ def create_jellyfin_router() -> APIRouter:
                 src["SupportsDirectStream"] = False
                 src["DirectStreamUrl"] = None
             if req_audio_idx is not None:
-                src["DefaultAudioStreamIndex"] = int(req_audio_idx)
+                with contextlib.suppress(TypeError, ValueError):
+                    src["DefaultAudioStreamIndex"] = int(req_audio_idx)
             if req_sub_idx is not None:
-                src["DefaultSubtitleStreamIndex"] = int(req_sub_idx)
+                with contextlib.suppress(TypeError, ValueError):
+                    src["DefaultSubtitleStreamIndex"] = int(req_sub_idx)
 
         # Bitmap or client-unsupported styled subtitles must be burned into the
         # video, which requires transcoding. Mark the stream Encode and include
@@ -2425,17 +2454,20 @@ def create_jellyfin_router() -> APIRouter:
         filename: str,
         request: Request,
         user: OptionalJellyfinUser,
+        db_session: SessionDep,
     ) -> Response:
         cfg = _get_config(request)
         if user is None and not cfg.allow_unauthenticated_streams:
             raise UnauthorizedError("Authentication required", code="unauthorized")
-        session = _get_audio_hls_session(session_id, item_id)
+        if user is not None:
+            await _load_authorized_item(db_session, user, item_id)
+        session = await _get_audio_hls_session(session_id, item_id)
         if session is None:
             raise NotFoundError("Transcode session not found", code="file_not_found")
         output_dir = Path(session["dir"])
         if filename == "stream.m3u8":
             playlist = output_dir / "stream.m3u8"
-            if not playlist.is_file():
+            if not await asyncio.to_thread(playlist.is_file):
                 raise NotFoundError("Transcode playlist not found", code="file_not_found")
             return FileResponse(
                 playlist,
@@ -2444,7 +2476,7 @@ def create_jellyfin_router() -> APIRouter:
             )
         if _AUDIO_HLS_SEGMENT_RE.fullmatch(filename):
             segment = output_dir / filename
-            if not segment.is_file():
+            if not await asyncio.to_thread(segment.is_file):
                 raise NotFoundError("Transcode segment not found", code="file_not_found")
             return FileResponse(segment, media_type="video/MP2T")
         raise NotFoundError("Transcode segment not found", code="file_not_found")
@@ -2588,13 +2620,17 @@ def create_jellyfin_router() -> APIRouter:
         # Creating a new session each time exhausts the concurrency limit and
         # the server starts answering 503.
         transcode_session = None
+        req_burn_in = getattr(plan, "subtitle_burn_in_index", None)
         for existing in list(manager.sessions.values()):
+            existing_plan = getattr(existing, "plan", None)
+            existing_burn_in = getattr(existing_plan, "subtitle_burn_in_index", None)
             if (
                 not existing.is_stopped
                 and existing.user_id == user.id
                 and existing.item_id == item.id
                 and existing.file_id == media_file.id
                 and abs((existing.start_offset or 0.0) - start_seconds) < 1.0
+                and existing_burn_in == req_burn_in
             ):
                 transcode_session = existing
                 break
@@ -2968,7 +3004,7 @@ def create_jellyfin_router() -> APIRouter:
             state = await _load_or_create_state(session, user.id, item.id)
             state.played = True
             state.position_ms = 0
-            state.play_count = max(1, state.play_count)
+            state.play_count = max(1, int(state.play_count or 0))
             state.last_played_at = utcnow()
             await session.commit()
             return user_data_dto(item.id, state)
@@ -3176,13 +3212,13 @@ def create_jellyfin_router() -> APIRouter:
         keys: KeysDep,
         session: SessionDep,
     ) -> list[dict[str, Any]]:
-        await _load_authorized_item(session, user, item_id)
+        item = await _load_authorized_item(session, user, item_id)
         server_id = server_id_for_keys(keys)
         collections = list(
             await session.scalars(
                 select(Collection)
                 .join(CollectionItem, CollectionItem.collection_id == Collection.id)
-                .where(CollectionItem.media_item_id == item_id)
+                .where(CollectionItem.media_item_id == item.id)
                 .order_by(Collection.name.asc())
             )
         )
@@ -3343,6 +3379,14 @@ def create_jellyfin_router() -> APIRouter:
         playlist = await session.get(Playlist, playlist_id)
         if playlist is None or (playlist.user_id != user.id and user.role != "admin"):
             raise NotFoundError("Playlist not found", code="playlist_not_found")
+        lib_ids = await _accessible_library_ids(session, user)
+        visible_count = sum(
+            1
+            for entry in playlist.items
+            if entry.item is not None
+            and entry.item.library_id in lib_ids
+            and is_rating_permitted(entry.item.content_rating, user.max_rating)
+        )
         return {
             "Name": playlist.name,
             "Id": playlist.id,
@@ -3351,7 +3395,7 @@ def create_jellyfin_router() -> APIRouter:
             "MediaType": "Unknown",
             "IsFolder": True,
             "Overview": playlist.description,
-            "ChildCount": len(playlist.items),
+            "ChildCount": visible_count,
         }
 
     @router.get("/Playlists/{playlist_id}/Items")
@@ -3430,12 +3474,11 @@ def create_jellyfin_router() -> APIRouter:
         if not name:
             raise ValidationError("Playlist name cannot be empty", code="empty_playlist_name")
         item_ids = [str(item) for item in (data.get("Ids") or []) if str(item).strip()]
+        resolved_ids: list[str] = []
         if item_ids:
-            existing = set(
-                await session.scalars(select(MediaItem.id).where(MediaItem.id.in_(set(item_ids))))
-            )
-            if any(item_id not in existing for item_id in item_ids):
-                raise NotFoundError("Media item not found", code="item_not_found")
+            for item_id in item_ids:
+                resolved = await _load_authorized_item(session, user, item_id)
+                resolved_ids.append(resolved.id)
         now = utcnow()
         playlist = Playlist(
             user_id=user.id,
@@ -3445,7 +3488,7 @@ def create_jellyfin_router() -> APIRouter:
         )
         session.add(playlist)
         await session.flush()
-        for position, item_id in enumerate(item_ids):
+        for position, item_id in enumerate(resolved_ids):
             session.add(
                 PlaylistItem(playlist_id=playlist.id, item_id=item_id, position=position)
             )
@@ -3463,18 +3506,17 @@ def create_jellyfin_router() -> APIRouter:
         item_ids = _split_query_ids(ids)
         if not item_ids:
             raise ValidationError("No item IDs provided", code="no_item_ids")
-        existing = set(
-            await session.scalars(select(MediaItem.id).where(MediaItem.id.in_(set(item_ids))))
-        )
-        if any(item_id not in existing for item_id in item_ids):
-            raise NotFoundError("Media item not found", code="item_not_found")
+        resolved_ids: list[str] = []
+        for item_id in item_ids:
+            resolved = await _load_authorized_item(session, user, item_id)
+            resolved_ids.append(resolved.id)
         max_position = await session.scalar(
             select(func.max(PlaylistItem.position)).where(
                 PlaylistItem.playlist_id == playlist.id
             )
         )
         next_position = (max_position if max_position is not None else -1) + 1
-        for item_id in item_ids:
+        for item_id in resolved_ids:
             session.add(
                 PlaylistItem(playlist_id=playlist.id, item_id=item_id, position=next_position)
             )

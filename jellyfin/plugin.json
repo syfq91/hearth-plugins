@@ -18,12 +18,16 @@
         "title": "Server Name",
         "type": "string",
         "default": "Hearth",
+        "minLength": 1,
+        "maxLength": 100,
         "description": "Display name advertised to Jellyfin clients"
       },
       "advertised_version": {
         "title": "Advertised Server Version",
         "type": "string",
         "default": "12.4.0",
+        "minLength": 1,
+        "maxLength": 32,
         "description": "Jellyfin server version string advertised in /System/Info/Public"
       },
       "advertised_server_url": {
