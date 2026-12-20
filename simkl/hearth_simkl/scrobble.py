@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -37,7 +38,6 @@ from hearth_simkl.store import (
 WATCHED_THRESHOLD = 80.0
 REFRESH_INTERVAL = timedelta(minutes=10)
 SEEK_TOLERANCE = 3.0
-SCRUB_SETTLE = 5.0
 SEEK_HOLD = timedelta(seconds=3)
 MIN_CALL_INTERVAL = timedelta(seconds=1)
 DEFAULT_COOLDOWN = timedelta(seconds=60)
@@ -103,6 +103,9 @@ class RateLimiter:
         if previous is None or until > previous:
             self._next[user_id] = until
 
+    def prune(self, now: datetime) -> None:
+        self._next = {user_id: until for user_id, until in self._next.items() if until > now}
+
 
 @dataclass
 class SessionTracker:
@@ -148,15 +151,27 @@ class LiveScrobbler:
         sessionmaker: async_sessionmaker[AsyncSession],
         client: SimklClient,
         logger: logging.Logger,
+        user_lock: Callable[[str], asyncio.Lock] | None = None,
     ) -> None:
         self.sessionmaker = sessionmaker
         self.client = client
         self.logger = logger
+        self._user_lock = user_lock
+        self._local_locks: dict[str, asyncio.Lock] = {}
         self._trackers: dict[str, SessionTracker] = {}
         self.min_call_interval = MIN_CALL_INTERVAL
         self._limiter = RateLimiter(self.min_call_interval)
         self._stop = asyncio.Event()
         self._refresh_task: asyncio.Task[None] | None = None
+
+    def _lock_for_user(self, user_id: str) -> asyncio.Lock:
+        if self._user_lock is not None:
+            return self._user_lock(user_id)
+        lock = self._local_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._local_locks[user_id] = lock
+        return lock
 
     async def start(self) -> None:
         if self._refresh_task is None:
@@ -205,9 +220,8 @@ class LiveScrobbler:
                     return
                 late = SessionTracker(user_id=user_id, item_id=item_id, last_progress=progress)
                 await self._handle_stop(late, now)
-                tracker.stopped_item_id = item_id
-                if tracker.state in (ScrobbleState.STARTED, ScrobbleState.PAUSED):
-                    tracker.state = ScrobbleState.NOT_STARTED
+                if late.state == ScrobbleState.STOPPED:
+                    tracker.stopped_item_id = item_id
                 self._prune()
                 return
             if tracker.item_id != item_id or now - tracker.last_event > STALE_AFTER:
@@ -234,6 +248,16 @@ class LiveScrobbler:
             if progress is None:
                 return
             tracker.last_event_progress = progress
+            if (
+                tracker.state == desired
+                and desired == ScrobbleState.STARTED
+                and self._jumped(tracker, progress)
+            ):
+                if tracker.seek_pending is None:
+                    tracker.seek_pending = now
+            elif tracker.state == desired and desired == ScrobbleState.STARTED:
+                tracker.seek_pending = None
+
             if tracker.state == desired:
                 due_refresh = (
                     desired == ScrobbleState.STARTED
@@ -249,11 +273,6 @@ class LiveScrobbler:
                 if not due_refresh and not jumped:
                     return
 
-            if (
-                tracker.last_sent_progress is not None
-                and abs(progress - tracker.last_sent_progress) > SEEK_TOLERANCE
-            ):
-                tracker.seek_pending = now
             if tracker.abandoned or tracker.state == ScrobbleState.STOPPED:
                 return
             if tracker.next_attempt is not None and now < tracker.next_attempt:
@@ -290,6 +309,7 @@ class LiveScrobbler:
                 progress,
                 WATCHED_THRESHOLD,
             )
+        terminal = False
         for attempt in range(1, STOP_ATTEMPTS + 1):
             next_allowed = self._limiter.get_next_allowed(tracker.user_id)
             if next_allowed is not None and next_allowed > now:
@@ -305,9 +325,16 @@ class LiveScrobbler:
                 now = _now()
             self._limiter.mark_executed(tracker.user_id, now)
             outcome = await self._send(tracker, "stop", progress, stop=True)
-            if outcome in (Outcome.SUCCEEDED, Outcome.SKIPPED):
+            if outcome in (Outcome.SUCCEEDED, Outcome.SKIPPED, Outcome.PERMANENT):
+                terminal = True
+                if outcome == Outcome.PERMANENT:
+                    self.logger.warning(
+                        "Could not record completed Simkl playback of item %s after %d attempt(s)",
+                        tracker.item_id,
+                        attempt,
+                    )
                 break
-            if outcome == Outcome.PERMANENT or attempt == STOP_ATTEMPTS:
+            if attempt == STOP_ATTEMPTS:
                 self.logger.warning(
                     "Could not record completed Simkl playback of item %s after %d attempt(s)",
                     tracker.item_id,
@@ -315,8 +342,10 @@ class LiveScrobbler:
                 )
                 break
             await asyncio.sleep(STOP_RETRY_DELAY * attempt)
-        tracker.state = ScrobbleState.STOPPED
-        tracker.stopped_item_id = tracker.item_id
+            now = _now()
+        if terminal:
+            tracker.state = ScrobbleState.STOPPED
+            tracker.stopped_item_id = tracker.item_id
 
     def _record(
         self, tracker: SessionTracker, outcome: Outcome, desired: ScrobbleState, now: datetime
@@ -364,54 +393,60 @@ class LiveScrobbler:
         *,
         stop: bool = False,
     ) -> Outcome:
-        token = await load_token(self.sessionmaker, tracker.user_id)
-        if token is None:
-            return Outcome.SKIPPED
-        settings = await load_settings(self.sessionmaker, tracker.user_id)
-        item, series_item, file_name = await self._load_item(tracker.item_id)
-        if item is None or item.type not in ("movie", "episode"):
-            return Outcome.SKIPPED
-        if not self._eligible(settings, item):
-            return Outcome.SKIPPED
+        async with self._lock_for_user(tracker.user_id):
+            token = await load_token(self.sessionmaker, tracker.user_id)
+            if token is None:
+                return Outcome.SKIPPED
+            settings = await load_settings(self.sessionmaker, tracker.user_id)
+            item, series_item, file_name = await self._load_item(tracker.item_id)
+            if item is None or item.type not in ("movie", "episode"):
+                return Outcome.SKIPPED
+            if not self._eligible(settings, item):
+                return Outcome.SKIPPED
 
-        request = tracker.resolved
-        if request is None:
-            request = build_scrobble_request(item, series_item, progress)
-        if request is None or tracker.unmatched:
-            return Outcome.SKIPPED
+            if tracker.resolved is not None:
+                request = {**tracker.resolved, "progress": min(100.0, max(0.0, float(progress)))}
+            else:
+                request = build_scrobble_request(item, series_item, progress)
+            if request is None or tracker.unmatched:
+                return Outcome.SKIPPED
 
-        allow_rewatch = stop and settings.allow_rewatch
-        on_refresh = lambda refreshed: save_token(  # noqa: E731
-            self.sessionmaker, tracker.user_id, refreshed
-        )
-        try:
-            status, data, retry_after = await self.client.scrobble(
-                token,
-                request,
-                action,
-                allow_rewatch=allow_rewatch,
-                on_token_refreshed=on_refresh,
-            )
-            if status == 404:
-                found = await self.client.search_file(token, file_name, on_refresh)
-                request = build_scrobble_request_from_file(found, item.type, progress)
-                if request is None:
-                    tracker.unmatched = True
-                    return Outcome.PERMANENT
-                tracker.resolved = request
+            allow_rewatch = stop and settings.allow_rewatch
+            current_token = token
+
+            async def on_refresh(refreshed: SimklToken) -> None:
+                nonlocal current_token
+                current_token = refreshed
+                await save_token(self.sessionmaker, tracker.user_id, refreshed)
+
+            try:
                 status, data, retry_after = await self.client.scrobble(
-                    token,
+                    current_token,
                     request,
                     action,
                     allow_rewatch=allow_rewatch,
                     on_token_refreshed=on_refresh,
                 )
-        except SimklAuthError:
-            await delete_token(self.sessionmaker, tracker.user_id)
-            return Outcome.PERMANENT
-        except SimklError as exc:
-            self.logger.warning("Simkl scrobble failed: %s", exc)
-            return Outcome.TRANSIENT
+                if status == 404:
+                    found = await self.client.search_file(current_token, file_name, on_refresh)
+                    resolved = build_scrobble_request_from_file(found, item.type, progress)
+                    if resolved is None:
+                        tracker.unmatched = True
+                        return Outcome.PERMANENT
+                    tracker.resolved = {k: v for k, v in resolved.items() if k != "progress"}
+                    status, data, retry_after = await self.client.scrobble(
+                        current_token,
+                        resolved,
+                        action,
+                        allow_rewatch=allow_rewatch,
+                        on_token_refreshed=on_refresh,
+                    )
+            except SimklAuthError:
+                await delete_token(self.sessionmaker, tracker.user_id)
+                return Outcome.PERMANENT
+            except SimklError as exc:
+                self.logger.warning("Simkl scrobble failed: %s", exc)
+                return Outcome.TRANSIENT
 
         if status == 409:
             return Outcome.SUCCEEDED
@@ -461,27 +496,28 @@ class LiveScrobbler:
 
     async def account(self, user_id: str) -> dict[str, Any] | None:
         """Read the linked Simkl account for the Profile page."""
-        token = await load_token(self.sessionmaker, user_id)
-        if token is None:
-            return None
+        async with self._lock_for_user(user_id):
+            token = await load_token(self.sessionmaker, user_id)
+            if token is None:
+                return None
 
-        async def on_refresh(refreshed: SimklToken) -> None:
-            await save_token(self.sessionmaker, user_id, refreshed)
+            async def on_refresh(refreshed: SimklToken) -> None:
+                await save_token(self.sessionmaker, user_id, refreshed)
 
-        try:
-            data = await self.client.get_user_settings(token, on_refresh)
-        except SimklError:
-            return None
-        if not data:
-            return None
-        account = data.get("account") if isinstance(data.get("account"), dict) else {}
-        user = data.get("user") if isinstance(data.get("user"), dict) else {}
-        return {
-            "id": account.get("id"),
-            "name": user.get("name"),
-            "plan": account.get("type"),
-            "legacy": False,
-        }
+            try:
+                data = await self.client.get_user_settings(token, on_refresh)
+            except SimklError:
+                return None
+            if not data:
+                return None
+            account = data.get("account") if isinstance(data.get("account"), dict) else {}
+            user = data.get("user") if isinstance(data.get("user"), dict) else {}
+            return {
+                "id": account.get("id"),
+                "name": user.get("name"),
+                "plan": account.get("type"),
+                "legacy": False,
+            }
 
     async def _refresh_loop(self) -> None:
         """Re-send an active start so Simkl's "now watching" does not expire."""
@@ -491,27 +527,38 @@ class LiveScrobbler:
                 return
             except TimeoutError:
                 pass
-            now = _now()
             for tracker in list(self._trackers.values()):
-                if (
-                    tracker.state != ScrobbleState.STARTED
-                    or tracker.last_success is None
-                    or now - tracker.last_success < REFRESH_INTERVAL
-                ):
+                if tracker.state != ScrobbleState.STARTED or tracker.abandoned:
                     continue
                 async with tracker.gate:
-                    if tracker.state != ScrobbleState.STARTED:
+                    now = _now()
+                    if (
+                        tracker.state != ScrobbleState.STARTED
+                        or tracker.abandoned
+                        or tracker.last_success is None
+                        or now - tracker.last_success < REFRESH_INTERVAL
+                        or (tracker.next_attempt is not None and now < tracker.next_attempt)
+                    ):
                         continue
-                    if self._limiter.can_execute(tracker.user_id, now):
-                        self._limiter.mark_executed(tracker.user_id, now)
-                        progress = tracker.last_sent_progress or 0.0
+                    if not self._limiter.can_execute(tracker.user_id, now):
+                        continue
+                    self._limiter.mark_executed(tracker.user_id, now)
+                    progress = tracker.last_sent_progress or 0.0
+                    try:
                         outcome = await self._send(tracker, "start", progress)
                         self._record(tracker, outcome, ScrobbleState.STARTED, now)
+                    except Exception:
+                        self.logger.exception(
+                            "Unexpected error refreshing Simkl scrobble for user %s",
+                            tracker.user_id,
+                        )
 
     def _prune(self) -> None:
-        cutoff = _now() - RETENTION
+        now = _now()
+        cutoff = now - RETENTION
+        self._limiter.prune(now)
         self._trackers = {
             user_id: tracker
             for user_id, tracker in self._trackers.items()
-            if tracker.last_event >= cutoff
+            if tracker.last_event >= cutoff or tracker.gate.locked()
         }

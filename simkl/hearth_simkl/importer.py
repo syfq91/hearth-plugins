@@ -56,8 +56,9 @@ class _Index:
 
 async def _build_index(session: AsyncSession, user_id: str) -> _Index:
     user = await session.get(User, user_id)
-    statement = select(MediaItem).where(MediaItem.type.in_(("movie", "series", "episode")))
-    if user is None or user.role != "admin":
+    is_admin = user is not None and user.role == "admin"
+    statement = select(MediaItem).where(MediaItem.type.in_(("movie", "series")))
+    if not is_admin:
         statement = statement.join(
             LibraryAccess, LibraryAccess.library_id == MediaItem.library_id
         ).where(LibraryAccess.user_id == user_id)
@@ -72,9 +73,14 @@ async def _build_index(session: AsyncSession, user_id: str) -> _Index:
             for key in keys:
                 index._add(index.series, key, item.id)
 
-    rows = await session.execute(
-        select(Episode, MediaItem.provider_ids).join(MediaItem, MediaItem.id == Episode.item_id)
+    ep_statement = select(Episode, MediaItem.provider_ids).join(
+        MediaItem, MediaItem.id == Episode.item_id
     )
+    if not is_admin:
+        ep_statement = ep_statement.join(
+            LibraryAccess, LibraryAccess.library_id == MediaItem.library_id
+        ).where(LibraryAccess.user_id == user_id)
+    rows = await session.execute(ep_statement)
     for episode, provider_ids in rows:
         tvdb = (provider_ids or {}).get("tvdb")
         if tvdb not in (None, ""):
@@ -114,6 +120,29 @@ def _episode_coords(
     return season.get("number"), episode.get("number")
 
 
+def _record_mark(
+    marks: dict[str, datetime | None],
+    item_id: str,
+    watched_at: datetime | None,
+) -> None:
+    if item_id not in marks:
+        marks[item_id] = watched_at
+        return
+    existing = marks[item_id]
+    if watched_at is not None and (existing is None or watched_at > existing):
+        marks[item_id] = watched_at
+
+
+def _normalize_tvdb_id(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return value.strip()
+    return None
+
+
 def collect_marks(index: _Index, all_items: SimklAllItems) -> dict[str, datetime | None]:
     """Return item id -> last watched date for every Simkl watch in the library."""
     marks: dict[str, datetime | None] = {}
@@ -121,19 +150,19 @@ def collect_marks(index: _Index, all_items: SimklAllItems) -> dict[str, datetime
     for source, anime in ((all_items.movies, False), (all_items.anime, True)):
         for entry in source:
             status = str(entry.get("status") or "").lower()
-            if status == "plantowatch":
+            if status != "completed":
                 continue
             is_movie = (
                 str(entry.get("anime_type") or "").lower() == "movie"
                 if anime
-                else status == "completed"
+                else True
             )
             if not is_movie:
                 continue
             ids = _entry_ids(entry, ("movie", "show"))
             item_id = index.find(index.movies, ids)
             if item_id:
-                marks[item_id] = parse_date(entry.get("last_watched_at"))
+                _record_mark(marks, item_id, parse_date(entry.get("last_watched_at")))
 
     for source in (all_items.shows, all_items.anime):
         for entry in source:
@@ -151,14 +180,14 @@ def collect_marks(index: _Index, all_items: SimklAllItems) -> dict[str, datetime
                 for episode in season["episodes"]:
                     if not isinstance(episode, dict):
                         continue
-                    tvdb_id = (
+                    tvdb_id = _normalize_tvdb_id(
                         (episode.get("ids") or {}).get("tvdb_id")
                         if isinstance(episode.get("ids"), dict)
                         else None
                     )
                     item_id = (
                         index.episodes_by_tvdb.get(f"tvdb:{tvdb_id}")
-                        if isinstance(tvdb_id, int)
+                        if tvdb_id is not None
                         else None
                     )
                     if item_id is None and series_id is not None:
@@ -166,7 +195,11 @@ def collect_marks(index: _Index, all_items: SimklAllItems) -> dict[str, datetime
                         if season_number is not None and number is not None:
                             item_id = index.episodes.get(f"{series_id}:{season_number}:{number}")
                     if item_id:
-                        marks[item_id] = parse_date(episode.get("watched_at")) or fallback
+                        _record_mark(
+                            marks,
+                            item_id,
+                            parse_date(episode.get("watched_at")) or fallback,
+                        )
     return marks
 
 
@@ -178,12 +211,27 @@ async def apply_import(
     """Mark library items watched from a Simkl history response."""
     async with sessionmaker() as session:
         marks = collect_marks(await _build_index(session, user_id), all_items)
+        item_ids = list(marks.keys())
+        existing_states: dict[str, UserItemState] = {}
+        chunk_size = 500
+        for start in range(0, len(item_ids), chunk_size):
+            batch = item_ids[start : start + chunk_size]
+            rows = await session.scalars(
+                select(UserItemState).where(
+                    UserItemState.user_id == user_id,
+                    UserItemState.item_id.in_(batch),
+                )
+            )
+            for state in rows:
+                existing_states[state.item_id] = state
+
         counts = {"marked": 0, "already_played": 0}
         for item_id, watched_at in marks.items():
-            state = await session.get(UserItemState, (user_id, item_id))
+            state = existing_states.get(item_id)
             if state is None:
                 state = UserItemState(user_id=user_id, item_id=item_id)
                 session.add(state)
+                existing_states[item_id] = state
             elif state.played:
                 counts["already_played"] += 1
                 continue

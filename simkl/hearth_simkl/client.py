@@ -144,6 +144,11 @@ class SimklClient:
             **({"client_secret": self.client_secret} if self.client_secret else {}),
         }
 
+    async def _get_http_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient()
+        return self._client
+
     async def _request(
         self,
         method: str,
@@ -156,8 +161,8 @@ class SimklClient:
     ) -> httpx.Response:
         url = f"{self.base_url}{path}"
         query = {**self._params(), **(params or {})}
-
-        async def _send(client: httpx.AsyncClient) -> httpx.Response:
+        client = await self._get_http_client()
+        try:
             return await client.request(
                 method,
                 url,
@@ -167,11 +172,17 @@ class SimklClient:
                 json=payload,
                 timeout=self.timeout_seconds,
             )
+        except httpx.HTTPError as exc:
+            raise SimklError(f"Simkl request failed: {exc}") from exc
 
-        if self._client is not None:
-            return await _send(self._client)
-        async with httpx.AsyncClient() as client:
-            return await _send(client)
+    @staticmethod
+    def _parse_json(response: httpx.Response) -> Any:
+        if not response.content:
+            return None
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise SimklError(f"Simkl returned invalid JSON (HTTP {response.status_code})") from exc
 
     @staticmethod
     def _error_detail(response: httpx.Response) -> str:
@@ -191,7 +202,7 @@ class SimklClient:
         )
         if response.status_code >= 400:
             raise SimklError(f"Simkl device request failed: {self._error_detail(response)}")
-        data = response.json()
+        data = self._parse_json(response)
         if not isinstance(data, dict) or not data.get("device_code") or not data.get("user_code"):
             raise SimklError("Simkl device response missing device_code or user_code")
         expires_in = int(data.get("expires_in", 900))
@@ -238,7 +249,7 @@ class SimklClient:
             raise SimklError(f"Simkl token request failed: {self._error_detail(response)}")
         if response.status_code >= 400:
             raise SimklError(f"Simkl token request failed: {self._error_detail(response)}")
-        token = SimklToken.from_response(response.json())
+        token = SimklToken.from_response(self._parse_json(response) or {})
         if token is None:
             raise SimklError("Simkl token response missing access_token")
         return token
@@ -256,11 +267,18 @@ class SimklClient:
                 "refresh_token": token.refresh_token,
             },
         )
+        if response.status_code == 400:
+            try:
+                data = response.json()
+            except ValueError:
+                data = {}
+            if isinstance(data, dict) and data.get("error") == "invalid_grant":
+                raise SimklAuthError("Simkl rejected the refresh token; relink required")
         if response.status_code == 401:
             raise SimklAuthError("Simkl rejected the refresh token; relink required")
         if response.status_code >= 400:
             raise SimklError(f"Simkl token refresh failed: {self._error_detail(response)}")
-        refreshed = SimklToken.from_response(response.json())
+        refreshed = SimklToken.from_response(self._parse_json(response) or {})
         if refreshed is None:
             raise SimklError("Simkl refresh response missing access_token")
         return refreshed
@@ -326,7 +344,7 @@ class SimklClient:
                 detail = f"{detail}, retry after {retry_after}s"
             raise SimklError(f"Simkl history sync failed: {detail}")
 
-        data = response.json() if response.content else {}
+        data = self._parse_json(response) or {}
         not_found = data.get("not_found") if isinstance(data, dict) else None
         if isinstance(not_found, dict) and any(
             not_found.get(key) for key in ("movies", "shows", "episodes")
@@ -349,17 +367,21 @@ class SimklClient:
         speaks HTTP and renews a rejected token once.
         """
         path = f"/scrobble/{action}"
-        if action == "stop" and allow_rewatch:
-            path += "?allow_rewatch=yes"
+        extra_params = {"allow_rewatch": "yes"} if action == "stop" and allow_rewatch else None
         response = await self._authorized(
-            "POST", path, token, on_token_refreshed, payload=payload
+            "POST",
+            path,
+            token,
+            on_token_refreshed,
+            payload=payload,
+            params=extra_params,
         )
         retry_after = response.headers.get("retry-after")
         try:
             cooldown = str(float(retry_after)) if retry_after else None
         except ValueError:
             cooldown = None
-        data = response.json() if response.content else None
+        data = self._parse_json(response)
         return response.status_code, data if isinstance(data, dict) else None, cooldown
 
     async def search_file(
@@ -380,7 +402,7 @@ class SimklClient:
         )
         if response.status_code >= 400:
             raise SimklError(f"Simkl file search failed: {self._error_detail(response)}")
-        data = response.json() if response.content else None
+        data = self._parse_json(response)
         return data if isinstance(data, dict) else None
 
     async def get_user_settings(
@@ -392,7 +414,7 @@ class SimklClient:
         response = await self._authorized("GET", "/users/settings", token, on_token_refreshed)
         if response.status_code >= 400:
             raise SimklError(f"Simkl account lookup failed: {self._error_detail(response)}")
-        data = response.json() if response.content else None
+        data = self._parse_json(response)
         return data if isinstance(data, dict) else None
 
     async def get_activities(
@@ -404,7 +426,7 @@ class SimklClient:
         response = await self._authorized("GET", "/sync/activities", token, on_token_refreshed)
         if response.status_code >= 400:
             raise SimklError(f"Simkl activities failed: {self._error_detail(response)}")
-        return SimklActivities.from_response(response.json() if response.content else None)
+        return SimklActivities.from_response(self._parse_json(response))
 
     async def get_all_items(
         self,
@@ -429,4 +451,4 @@ class SimklClient:
             raise SimklError("Simkl refused the import: this history is too large for one request")
         if response.status_code >= 400:
             raise SimklError(f"Simkl history import failed: {self._error_detail(response)}")
-        return SimklAllItems.from_response(response.json() if response.content else None)
+        return SimklAllItems.from_response(self._parse_json(response))

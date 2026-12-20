@@ -152,7 +152,9 @@ def build_scrobble_request(
     if season_number is None:
         return None
 
-    show = series_item or item
+    if series_item is None:
+        return None
+    show = series_item
     show_body: dict[str, Any] = {"title": show.title, "year": show.year}
     show_ids = _subset(simkl_ids(show.provider_ids), SHOW_ID_KEYS)
     if show_ids:

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
+from urllib.parse import urlencode
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
@@ -35,17 +37,18 @@ from hearth_simkl.client import (
     SimklClient,
     SimklError,
     SimklExpired,
-    SimklPending,
 )
 from hearth_simkl.importer import apply_import, parse_date
 from hearth_simkl.mapping import build_history_payload
 from hearth_simkl.router import create_simkl_router
 from hearth_simkl.scrobble import LiveScrobbler
 from hearth_simkl.store import (
+    IMPORT_PREFIX,
     SETTINGS_PREFIX,
     DeviceLink,
     ImportState,
     SimklToken,
+    SimklUserSettings,
     delete_link,
     delete_token,
     load_import_state,
@@ -113,7 +116,14 @@ class SimklPlugin(
         self.config = SimklConfig(**config_data)
         if self._client is not None:
             self.context.logger.debug("Simkl configuration updated; client will be rebuilt")
+            old_client = self._client
             self._client = None
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                loop.create_task(old_client.close())
             if self._live is not None:
                 self._live.client = self._get_client()
 
@@ -134,7 +144,10 @@ class SimklPlugin(
         client = self._get_client()
         if self._live is None:
             self._live = LiveScrobbler(
-                self.context.sessionmaker, client, self.context.logger
+                self.context.sessionmaker,
+                client,
+                self.context.logger,
+                user_lock=self._user_lock,
             )
             await self._live.start()
         else:
@@ -171,21 +184,23 @@ class SimklPlugin(
 
     def get_external_urls(self, item: Any) -> list[dict[str, str]]:
         """Return a Simkl deep link when the item carries a usable provider id."""
+        if not self.config.client_id:
+            return []
         ids = item.provider_ids if isinstance(getattr(item, "provider_ids", None), dict) else {}
         if getattr(item, "type", None) not in ("movie", "series"):
             return []
+        base = self.config.base_url.rstrip("/")
         for key in ("imdb", "tmdb", "tvdb", "anidb", "anilist"):
             value = ids.get(key)
             if value not in (None, ""):
-                return [
+                query = urlencode(
                     {
-                        "name": "Simkl",
-                        "url": (
-                            f"https://api.simkl.com/redirect?to=Simkl"
-                            f"&client_id={self.config.client_id}&{key}={value}"
-                        ),
+                        "to": "Simkl",
+                        "client_id": self.config.client_id,
+                        key: str(value),
                     }
-                ]
+                )
+                return [{"name": "Simkl", "url": f"{base}/redirect?{query}"}]
         return []
 
     def get_router(self) -> APIRouter:
@@ -205,26 +220,25 @@ class SimklPlugin(
 
     async def complete_link(self, user_id: str) -> bool:
         """Poll Simkl once and store the token when the user approves."""
-        link = await load_link(self.context.sessionmaker, user_id)
-        if link is None:
-            raise ValidationError("No pending Simkl link", code="simkl_link_missing")
-        if link.expired:
-            await delete_link(self.context.sessionmaker, user_id)
-            raise ConflictError("Simkl link expired; start again", code="simkl_link_expired")
+        async with self._user_lock(user_id):
+            link = await load_link(self.context.sessionmaker, user_id)
+            if link is None:
+                raise ValidationError("No pending Simkl link", code="simkl_link_missing")
+            if link.expired:
+                await delete_link(self.context.sessionmaker, user_id)
+                raise ConflictError("Simkl link expired; start again", code="simkl_link_expired")
 
-        try:
-            token = await self._get_client().exchange_device(link.device_code)
-        except SimklExpired as exc:
-            await delete_link(self.context.sessionmaker, user_id)
-            raise ConflictError(
-                "Simkl link expired; start again", code="simkl_link_expired"
-            ) from exc
-        except SimklPending:
-            return False
+            try:
+                token = await self._get_client().exchange_device(link.device_code)
+            except SimklExpired as exc:
+                await delete_link(self.context.sessionmaker, user_id)
+                raise ConflictError(
+                    "Simkl link expired; start again", code="simkl_link_expired"
+                ) from exc
 
-        await save_token(self.context.sessionmaker, user_id, token)
-        await delete_link(self.context.sessionmaker, user_id)
-        return True
+            await save_token(self.context.sessionmaker, user_id, token)
+            await delete_link(self.context.sessionmaker, user_id)
+            return True
 
     async def cancel_link(self, user_id: str) -> None:
         """Discard a pending device code when the user cancels login."""
@@ -232,14 +246,15 @@ class SimklPlugin(
 
     async def unlink(self, user_id: str) -> None:
         """Forget all stored credentials for a user."""
-        token = await load_token(self.context.sessionmaker, user_id)
-        if token is not None:
-            try:
-                await self._get_client().revoke(token)
-            except SimklError as exc:
-                self.context.logger.warning("Simkl revoke failed: %s", exc)
-        await delete_token(self.context.sessionmaker, user_id)
-        await delete_link(self.context.sessionmaker, user_id)
+        async with self._user_lock(user_id):
+            token = await load_token(self.context.sessionmaker, user_id)
+            if token is not None:
+                try:
+                    await self._get_client().revoke(token)
+                except SimklError as exc:
+                    self.context.logger.warning("Simkl revoke failed: %s", exc)
+            await delete_token(self.context.sessionmaker, user_id)
+            await delete_link(self.context.sessionmaker, user_id)
 
     async def now_playing(self, user_id: str, item_id: str, position_seconds: float) -> None:
         """No-op: this plugin syncs watch status, not live playback position."""
@@ -389,17 +404,35 @@ class SimklPlugin(
     async def tick(self) -> None:
         """Queue an import for users whose automatic interval has elapsed."""
         async with self.context.sessionmaker() as session:
-            keys = (
+            settings_rows = (
                 await session.scalars(
-                    select(Setting.key).where(Setting.key.startswith(SETTINGS_PREFIX))
+                    select(Setting).where(Setting.key.startswith(SETTINGS_PREFIX))
                 )
             ).all()
-            for key in keys:
-                user_id = key[len(SETTINGS_PREFIX) :]
-                settings = await load_settings(self.context.sessionmaker, user_id)
+            import_rows = (
+                await session.scalars(
+                    select(Setting).where(Setting.key.startswith(IMPORT_PREFIX))
+                )
+            ).all()
+            import_map: dict[str, ImportState] = {}
+            for row in import_rows:
+                uid = row.key[len(IMPORT_PREFIX) :]
+                try:
+                    data = json.loads(row.value)
+                except (TypeError, ValueError):
+                    data = None
+                import_map[uid] = ImportState.from_payload(data if isinstance(data, dict) else None)
+
+            for row in settings_rows:
+                user_id = row.key[len(SETTINGS_PREFIX) :]
+                try:
+                    data = json.loads(row.value)
+                except (TypeError, ValueError):
+                    data = None
+                settings = SimklUserSettings.from_payload(data if isinstance(data, dict) else None)
                 if not settings.auto_import:
                     continue
-                state = await load_import_state(self.context.sessionmaker, user_id)
+                state = import_map.get(user_id, ImportState())
                 last = parse_date(state.last_auto_run_at)
                 interval = timedelta(hours=settings.auto_import_hours) - timedelta(minutes=5)
                 if last is not None and datetime.now(UTC) - last < interval:
@@ -447,19 +480,46 @@ class SimklPlugin(
                 last = parse_date(state.last_import_at)
                 if last is not None and datetime.now(UTC) - last < timedelta(minutes=2):
                     return {"status": "skipped", "reason": "cooldown"}
-            account = hashlib.sha256(
-                (token.refresh_token or token.access_token).encode("utf-8")
-            ).hexdigest()
-            if state.cursor_account and state.cursor_account != account:
+
+            current_token = token
+
+            async def on_refresh(refreshed: SimklToken) -> None:
+                nonlocal current_token
+                current_token = refreshed
+                await save_token(self.context.sessionmaker, user_id, refreshed)
+
+            api = self._get_client()
+            account = state.cursor_account
+            get_user_settings = getattr(api, "get_user_settings", None)
+            if get_user_settings is not None:
+                try:
+                    user_data = await get_user_settings(current_token, on_refresh)
+                    acct = user_data.get("account") if isinstance(user_data, dict) else None
+                    acct_id = acct.get("id") if isinstance(acct, dict) else None
+                    if acct_id not in (None, ""):
+                        account = hashlib.sha256(f"simkl:{acct_id}".encode()).hexdigest()
+                except SimklAuthError:
+                    await delete_token(self.context.sessionmaker, user_id)
+                    state = replace(
+                        state,
+                        last_import_summary="Simkl login expired; link again",
+                        running="",
+                        message="Simkl login expired; link again",
+                    )
+                    await save_import_state(self.context.sessionmaker, user_id, state)
+                    return {"status": "unlinked"}
+                except SimklError:
+                    pass
+
+            if state.cursor_account and account and state.cursor_account != account:
                 full = True
-            if reset or state.cursor_account != account:
+            if reset or (state.cursor_account and account and state.cursor_account != account):
                 state = ImportState()
 
             now = _iso(datetime.now(UTC))
             state = replace(
                 state,
                 cursor_account=account,
-                last_import_at=now,
                 running="1",
                 message="Importing Simkl history...",
             )
@@ -467,12 +527,8 @@ class SimklPlugin(
                 state = replace(state, last_auto_run_at=now)
             await save_import_state(self.context.sessionmaker, user_id, state)
 
-            async def on_refresh(refreshed: SimklToken) -> None:
-                await save_token(self.context.sessionmaker, user_id, refreshed)
-
-            api = self._get_client()
             try:
-                activities = await api.get_activities(token, on_token_refreshed=on_refresh)
+                activities = await api.get_activities(current_token, on_token_refreshed=on_refresh)
                 changed = full
                 for field, latest in (
                     ("cursor_shows", activities.tv_shows),
@@ -490,7 +546,7 @@ class SimklPlugin(
                         if watermark is not None:
                             date_from = _iso(watermark - timedelta(seconds=60))
                     items = await api.get_all_items(
-                        token, date_from=date_from, on_token_refreshed=on_refresh
+                        current_token, date_from=date_from, on_token_refreshed=on_refresh
                     )
                     counts = await apply_import(self.context.sessionmaker, user_id, items)
 
